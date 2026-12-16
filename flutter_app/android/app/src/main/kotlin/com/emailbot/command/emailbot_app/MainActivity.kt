@@ -9,8 +9,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +43,7 @@ import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -55,8 +61,14 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     private var pendingDeviceAction: Map<String, Any?>? = null
 
     private var methodChannel: MethodChannel? = null
-    private var recorder: MediaRecorder? = null
-    private var audioFile: File? = null
+    private var audioRecord: AudioRecord? = null
+    private var recordingThread: Thread? = null
+    @Volatile private var recordingActive = false
+    @Volatile private var liveMicLevel = 0.0
+    private var pcmBuffer: ByteArrayOutputStream? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var autoGainControl: AutomaticGainControl? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
@@ -324,71 +336,183 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    @Suppress("DEPRECATION")
+    @Suppress("MissingPermission")
     private fun startRecordingInternal(): Boolean {
         return try {
             stopRecordingInternal()
-            val out = File(cacheDir, "karl_duet_voice.m4a")
-            if (out.exists()) out.delete()
-            audioFile = out
+            val sampleRate = 16000
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+                .coerceAtLeast(3200)
+            val bufSize = (minBuf * 2).coerceAtLeast(6400)
 
-            val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(this)
-            } else {
-                MediaRecorder()
+            // Prefer VOICE_COMMUNICATION: enables Samsung/Android dual-mic hardware beamforming,
+            // DSP crowd noise suppression, and echo cancellation (same pipeline as Claude Voice / calls).
+            val sources = intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+            )
+            var chosenRecord: AudioRecord? = null
+            for (src in sources) {
+                try {
+                    val candidate = AudioRecord(src, sampleRate, channelConfig, audioFormat, bufSize)
+                    if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                        chosenRecord = candidate
+                        break
+                    } else {
+                        candidate.release()
+                    }
+                } catch (_: Exception) {
+                }
             }
-            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            rec.setAudioEncodingBitRate(48000)
-            rec.setAudioSamplingRate(16000)
-            rec.setOutputFile(out.absolutePath)
-            rec.prepare()
-            rec.start()
-            recorder = rec
+            val ar = chosenRecord ?: return false
+
+            // Attach native Android hardware audio DSP effects to isolate speech in noisy/crowded places
+            val sessionId = ar.audioSessionId
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    autoGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {
+            }
+
+            val out = ByteArrayOutputStream(32000 * 6)
+            pcmBuffer = out
+            audioRecord = ar
+            liveMicLevel = 0.0
+            recordingActive = true
+            ar.startRecording()
+
+            val t = Thread {
+                val frame = ShortArray(1024)
+                val byteFrame = ByteArray(frame.size * 2)
+                val maxBytes = 10 * 1024 * 1024 // 10 MB cap (~5 min at 16kHz mono)
+                while (recordingActive) {
+                    val read = try {
+                        ar.read(frame, 0, frame.size)
+                    } catch (_: Exception) {
+                        -1
+                    }
+                    if (read <= 0) continue
+
+                    // Compute smooth RMS loudness in dB (0..1) for JarvisOrb + adaptive silence end-of-turn
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val s = frame[i].toInt()
+                        sumSq += (s * s).toDouble()
+                        byteFrame[i * 2] = (s and 0xFF).toByte()
+                        byteFrame[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+                    }
+                    val rms = Math.sqrt(sumSq / read.toDouble())
+                    liveMicLevel = if (rms <= 1.0) {
+                        0.0
+                    } else {
+                        val db = 20.0 * Math.log10(rms / 32767.0)
+                        ((db + 50.0) / 45.0).coerceIn(0.0, 1.0)
+                    }
+
+                    synchronized(out) {
+                        if (out.size() < maxBytes) {
+                            out.write(byteFrame, 0, read * 2)
+                        }
+                    }
+                }
+            }.apply {
+                name = "KarlDuetAudioCapture"
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+            recordingThread = t
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             cleanupRecorder()
             false
         }
     }
 
+    private fun buildWavBytes(pcm: ByteArray, sampleRate: Int = 16000): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2 // 16-bit mono
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte()
+        header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte()
+        header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0 // PCM chunk size
+        header[20] = 1; header[21] = 0 // PCM format
+        header[22] = 1; header[23] = 0 // Mono
+        header[24] = (sampleRate and 0xff).toByte()
+        header[25] = ((sampleRate shr 8) and 0xff).toByte()
+        header[26] = ((sampleRate shr 16) and 0xff).toByte()
+        header[27] = ((sampleRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte()
+        header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte()
+        header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = 2; header[33] = 0 // Block align
+        header[34] = 16; header[35] = 0 // Bits per sample
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (pcm.size and 0xff).toByte()
+        header[41] = ((pcm.size shr 8) and 0xff).toByte()
+        header[42] = ((pcm.size shr 16) and 0xff).toByte()
+        header[43] = ((pcm.size shr 24) and 0xff).toByte()
+        val wav = ByteArray(44 + pcm.size)
+        System.arraycopy(header, 0, wav, 0, 44)
+        System.arraycopy(pcm, 0, wav, 44, pcm.size)
+        return wav
+    }
+
     private fun stopRecordingInternal(): ByteArray? {
-        val rec = recorder ?: return null
-        val file = audioFile
-        recorder = null
-        audioFile = null
+        val ar = audioRecord ?: return null
+        val out = pcmBuffer
+        val thread = recordingThread
+        recordingActive = false
+        audioRecord = null
+        pcmBuffer = null
+        recordingThread = null
+        liveMicLevel = 0.0
         return try {
-            rec.stop()
-            rec.release()
-            val bytes = if (file != null && file.exists()) file.readBytes() else null
-            file?.delete()
-            bytes
-        } catch (e: Exception) {
-            try {
-                rec.release()
-            } catch (_: Exception) {
-            }
-            file?.delete()
+            try { ar.stop() } catch (_: Exception) {}
+            try { thread?.join(450L) } catch (_: Exception) {}
+            releaseAudioEffects()
+            try { ar.release() } catch (_: Exception) {}
+            val pcm = if (out != null) synchronized(out) { out.toByteArray() } else ByteArray(0)
+            if (pcm.isEmpty()) null else buildWavBytes(pcm, 16000)
+        } catch (_: Exception) {
+            releaseAudioEffects()
+            try { ar.release() } catch (_: Exception) {}
             null
         }
     }
 
-    /** Loudness of the running voice recording, 0..1 on a dB scale (for the Jarvis orb). */
-    private fun micLevelInternal(): Double {
-        val rec = recorder ?: return 0.0
-        return try {
-            val amp = rec.maxAmplitude.toDouble()
-            if (amp <= 0.0) {
-                0.0
-            } else {
-                val db = 20.0 * Math.log10(amp / 32767.0)
-                ((db + 46.0) / 46.0).coerceIn(0.0, 1.0)
-            }
-        } catch (_: Exception) {
-            0.0
-        }
+    private fun releaseAudioEffects() {
+        try { noiseSuppressor?.release() } catch (_: Exception) {}
+        try { echoCanceler?.release() } catch (_: Exception) {}
+        try { autoGainControl?.release() } catch (_: Exception) {}
+        noiseSuppressor = null
+        echoCanceler = null
+        autoGainControl = null
     }
+
+    /** Loudness of the running voice recording, 0..1 on a dB scale (for the Jarvis orb). */
+    private fun micLevelInternal(): Double = if (recordingActive) liveMicLevel else 0.0
 
     // --- Iron Man Jarvis Native Android Device Hands ---
 
@@ -456,6 +580,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     (action["query"] ?: "food").toString().trim(),
                     (action["app"] ?: "auto").toString().trim().lowercase(Locale.US)
                 )
+                "book_ride" -> handleBookRide(
+                    (action["destination"] ?: "").toString().trim(),
+                    (action["app"] ?: "auto").toString().trim().lowercase(Locale.US)
+                )
+                "youtube_search" -> handleYouTubeSearch((action["query"] ?: "").toString().trim())
+                "sms_draft" -> handleSmsDraft(action, allowPermissionPrompt)
                 "set_alarm" -> handleSetAlarm(
                     (action["hour"] as? Number)?.toInt() ?: 7,
                     (action["minute"] as? Number)?.toInt() ?: 0,
@@ -660,6 +790,136 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         )
     }
 
+    private fun handleBookRide(destination: String, preferredApp: String): Map<String, Any> {
+        val dest = destination.trim()
+        if (dest.isNotEmpty()) {
+            copyTextToClipboard("Karl Duet Ride Destination", dest)
+        }
+        val catalog = listOf(
+            Triple("bolt", "ee.mtakso.client", "Bolt"),
+            Triple("uber", "com.ubercab", "Uber"),
+            Triple("yango", "com.yandex.yango", "Yango"),
+        )
+
+        fun launchRideProvider(id: String, pkg: String, name: String): Map<String, Any>? {
+            if (!isAppInstalled(pkg)) return null
+            if (id == "uber" && dest.isNotEmpty()) {
+                val uberUri = "uber://?action=setPickup&pickup=my_location&dropoff[formatted_address]=${Uri.encode(dest)}"
+                if (launchUrl(uberUri, preferredPackage = pkg)) {
+                    return mapOf("ok" to true, "message" to "Opened Uber with destination '$dest'.")
+                }
+            }
+            if (launchPackage(pkg)) {
+                val clipNote = if (dest.isNotEmpty()) " ('$dest' copied to clipboard - paste in Where to?)" else ""
+                return mapOf("ok" to true, "message" to "Opened $name$clipNote.")
+            }
+            return null
+        }
+
+        if (preferredApp.isNotBlank() && preferredApp != "auto") {
+            val match = catalog.firstOrNull { it.first == preferredApp }
+            if (match != null) {
+                launchRideProvider(match.first, match.second, match.third)?.let { return it }
+            }
+        }
+        for ((id, pkg, name) in catalog) {
+            launchRideProvider(id, pkg, name)?.let { return it }
+        }
+        // Fallback: Bolt web or Google Maps directions
+        val webUrl = if (dest.isNotEmpty()) {
+            "https://m.uber.com/ul/?action=setPickup&pickup=my_location&dropoff[formatted_address]=${Uri.encode(dest)}"
+        } else {
+            "https://bolt.eu/"
+        }
+        val ok = launchUrl(webUrl)
+        return mapOf(
+            "ok" to ok,
+            "message" to if (ok) "Opened web ride booking for '$dest'." else "Install Bolt, Uber, or Yango to book directly."
+        )
+    }
+
+    private fun handleYouTubeSearch(query: String): Map<String, Any> {
+        val q = query.trim()
+        if (q.isEmpty()) return handleOpenApp("youtube")
+        val ytPkg = "com.google.android.youtube"
+        val url = "https://www.youtube.com/results?search_query=${Uri.encode(q)}"
+        val ok = launchUrl(url, preferredPackage = if (isAppInstalled(ytPkg)) ytPkg else null)
+        return mapOf("ok" to ok, "message" to if (ok) "Opened YouTube for '$q'." else "Could not open YouTube.")
+    }
+
+    private fun handleSmsDraft(action: Map<String, Any?>, allowPermissionPrompt: Boolean): Map<String, Any> {
+        var phone = (action["phone"] ?: "").toString().trim()
+        val contact = (action["contact"] ?: "").toString().trim()
+        val fallbackNum = (action["fallback_number"] ?: "").toString().trim()
+        val text = (action["text"] ?: "").toString().trim()
+        var resolvedName = contact
+
+        if (phone.isEmpty() && contact.isNotEmpty()) {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                if (fallbackNum.isNotEmpty()) {
+                    phone = fallbackNum
+                } else if (allowPermissionPrompt) {
+                    pendingDeviceAction = action
+                    ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CONTACTS), callPermReqCode)
+                    return mapOf(
+                        "ok" to true,
+                        "override_answer" to true,
+                        "message" to "Tap Allow for Contacts access so I can open SMS for $contact."
+                    )
+                } else {
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "Contacts permission is needed to text $contact by name."
+                    )
+                }
+            } else {
+                val matches = lookupPhoneContacts(extractContactAliases(action, contact))
+                if (matches.size == 1 && !matches[0].isFuzzyOnly) {
+                    resolvedName = matches[0].name
+                    phone = matches[0].number
+                } else if (matches.isNotEmpty()) {
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "suggestions" to buildContactSuggestionsPayload(
+                            matches,
+                            actionType = "sms_draft",
+                            whatsappText = text
+                        ),
+                        "message" to buildSpokenSuggestionsMessage(contact, matches, "text")
+                    )
+                } else if (fallbackNum.isNotEmpty()) {
+                    phone = fallbackNum
+                } else {
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "I couldn't find $contact in your phone contacts."
+                    )
+                }
+            }
+        }
+
+        val cleanNum = phone.replace(Regex("[^\\d+]"), "")
+        if (cleanNum.replace("+", "").length < 3) {
+            return mapOf("ok" to false, "override_answer" to true, "message" to "Invalid phone number for SMS.")
+        }
+        return try {
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$cleanNum")).apply {
+                putExtra("sms_body", text)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            val label = if (resolvedName.isNotEmpty()) resolvedName else cleanNum
+            mapOf("ok" to true, "message" to "Opened SMS draft to $label.")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "override_answer" to true, "message" to "Could not open Messages: ${e.message}")
+        }
+    }
+
     private fun handleSetAlarm(hour: Int, minute: Int, label: String): Map<String, Any> {
         val safeHr = hour.coerceIn(0, 23)
         val safeMin = minute.coerceIn(0, 59)
@@ -831,6 +1091,13 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             val act: Map<String, Any> = if (actionType == "whatsapp_draft") {
                 mapOf(
                     "type" to "whatsapp_draft",
+                    "phone" to m.number,
+                    "contact" to m.name,
+                    "text" to whatsappText
+                )
+            } else if (actionType == "sms_draft") {
+                mapOf(
+                    "type" to "sms_draft",
                     "phone" to m.number,
                     "contact" to m.name,
                     "text" to whatsappText
@@ -1445,6 +1712,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             "uber eats" to listOf("com.ubercab.eats"),
             "bolt" to listOf("ee.mtakso.client"),
             "uber" to listOf("com.ubercab"),
+            "yango" to listOf("com.yandex.yango"),
             "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
             "youtube" to listOf("com.google.android.youtube"),
             "youtube music" to listOf("com.google.android.apps.youtube.music"),
@@ -1491,13 +1759,15 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun cleanupRecorder() {
-        try {
-            recorder?.release()
-        } catch (_: Exception) {
-        }
-        recorder = null
-        audioFile?.delete()
-        audioFile = null
+        recordingActive = false
+        liveMicLevel = 0.0
+        try { audioRecord?.stop() } catch (_: Exception) {}
+        try { recordingThread?.join(300L) } catch (_: Exception) {}
+        releaseAudioEffects()
+        try { audioRecord?.release() } catch (_: Exception) {}
+        audioRecord = null
+        pcmBuffer = null
+        recordingThread = null
     }
 
     private fun scrubSpeechFillers(raw: String): String {
@@ -1528,7 +1798,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun canListenNow(): Boolean =
-        wakeWordActive && !wakeWordPaused && !ttsSpeaking && recorder == null && activityVisible
+        wakeWordActive && !wakeWordPaused && !ttsSpeaking && !recordingActive && audioRecord == null && activityVisible
 
     /** Ends an in-progress recognition so the mic is free. Returns true if it was listening. */
     private fun releaseMicFromRecognizer(): Boolean {

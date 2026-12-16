@@ -1285,6 +1285,52 @@ class EmailPipeline:
 
     # --- Claude Duet-Style Conversational Agent Chat ---
 
+    async def _enrich_device_action(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Enrich any device_action (deterministic OR LLM-emitted) with playable Spotify :play URIs, VIP aliases, and Memory defaults."""
+        action = result.get("device_action")
+        if not isinstance(action, dict) or not action:
+            return result
+        atype = str(action.get("type") or "").strip().lower()
+        if atype == "spotify_play":
+            q = str(action.get("query") or "").strip()
+            if q and not action.get("spotify_uri"):
+                try:
+                    resolved = await resolve_spotify_playable_uri(q)
+                    if resolved:
+                        sp_uri, sp_label = resolved
+                        action["spotify_uri"] = sp_uri
+                        action["resolved_title"] = sp_label
+                        result["answer"] = f"Playing {sp_label} on Spotify."
+                        result["suggested_action_label"] = f"Play: {sp_label[:34]}"
+                        result["highlights"] = [f"Spotify: {sp_label}"]
+                except Exception:
+                    pass
+        elif atype in {"call_dial", "whatsapp_draft", "sms_draft"}:
+            contact = str(action.get("contact") or "").strip()
+            has_num = bool(str(action.get("number") or action.get("phone") or "").strip())
+            mems: list[dict[str, Any]] = []
+            try:
+                mems = await self.db.list_memories(limit=50)
+            except Exception:
+                mems = []
+            if atype == "call_dial" and not str(action.get("sim") or "").strip():
+                def_sim = lookup_memory_default_sim(mems)
+                if def_sim:
+                    action["default_sim"] = def_sim
+            if contact and not has_num:
+                aliases: list[str] = [contact]
+                if contact.lower() in {"boss", "manager", "lead"} and self.rules.vip_senders:
+                    vip_name = (self.rules.vip_senders[0].name or "").strip()
+                    if vip_name and vip_name.lower() not in {"boss", "vip", "manager"}:
+                        aliases.insert(0, vip_name)
+                        action["contact_aliases"] = aliases
+                for alias in aliases:
+                    mem_phone = lookup_memory_phone(mems, alias)
+                    if mem_phone:
+                        action["fallback_number"] = mem_phone
+                        break
+        return result
+
     async def chat_with_agent(
         self,
         message: str,
@@ -1327,7 +1373,9 @@ class EmailPipeline:
         # Device actions (Spotify, Maps, Food, Alarm/Timer, Flashlight, Open App),
         # Live FX/GHS/Gold/Crypto, Exact Time, Rain/Weather, News, Schedule, Web Search.
         food_hint = "auto"
-        if any(w in clean_msg.lower() for w in ("order", "food", "jollof", "pizza", "burger", "waakye", "eat", "hungry")):
+        ride_hint = "auto"
+        low_clean = clean_msg.lower()
+        if any(w in low_clean for w in ("order", "food", "jollof", "pizza", "burger", "waakye", "eat", "hungry", "ride", "bolt", "uber", "yango", "cab", "taxi")):
             try:
                 mems = await self.db.list_memories(limit=30)
                 joined_mem = " ".join(str(m.get("content") or "").lower() for m in mems)
@@ -1335,51 +1383,17 @@ class EmailPipeline:
                     if k in joined_mem:
                         food_hint = v
                         break
+                for k, v in (("bolt", "bolt"), ("uber", "uber"), ("yango", "yango")):
+                    if f"{k} " in joined_mem or f"use {k}" in joined_mem or f"is {k}" in joined_mem:
+                        if k != "bolt" or "bolt food" not in joined_mem:
+                            ride_hint = v
+                            break
             except Exception:
                 pass
 
-        dev_res = detect_device_action(clean_msg, food_app_hint=food_hint)
+        dev_res = detect_device_action(clean_msg, food_app_hint=food_hint, ride_app_hint=ride_hint)
         if dev_res is not None:
-            action = dev_res.get("device_action")
-            if isinstance(action, dict) and action.get("type") == "spotify_play":
-                q = str(action.get("query") or "").strip()
-                if q and not action.get("spotify_uri"):
-                    try:
-                        resolved = await resolve_spotify_playable_uri(q)
-                        if resolved:
-                            sp_uri, sp_label = resolved
-                            action["spotify_uri"] = sp_uri
-                            action["resolved_title"] = sp_label
-                            dev_res["answer"] = f"Playing {sp_label} on Spotify."
-                            dev_res["suggested_action_label"] = f"Play: {sp_label[:34]}"
-                            dev_res["highlights"] = [f"Spotify: {sp_label}"]
-                    except Exception:
-                        pass
-            if isinstance(action, dict) and action.get("type") in {"call_dial", "whatsapp_draft"}:
-                contact = str(action.get("contact") or "").strip()
-                has_num = bool(str(action.get("number") or action.get("phone") or "").strip())
-                mems: list[dict[str, Any]] = []
-                try:
-                    mems = await self.db.list_memories(limit=50)
-                except Exception:
-                    mems = []
-                if action.get("type") == "call_dial" and not str(action.get("sim") or "").strip():
-                    def_sim = lookup_memory_default_sim(mems)
-                    if def_sim:
-                        action["default_sim"] = def_sim
-                if contact and not has_num:
-                    aliases: list[str] = [contact]
-                    if contact.lower() in {"boss", "manager", "lead"} and self.rules.vip_senders:
-                        vip_name = (self.rules.vip_senders[0].name or "").strip()
-                        if vip_name and vip_name.lower() not in {"boss", "vip", "manager"}:
-                            aliases.insert(0, vip_name)
-                            action["contact_aliases"] = aliases
-                    for alias in aliases:
-                        mem_phone = lookup_memory_phone(mems, alias)
-                        if mem_phone:
-                            action["fallback_number"] = mem_phone
-                            break
-            return dev_res
+            return await self._enrich_device_action(dev_res)
 
         if is_market_query(clean_msg):
             return await answer_live_market(clean_msg)
@@ -1508,7 +1522,7 @@ class EmailPipeline:
             response_model=AgentChatResult,
             temperature=0.25,
         )
-        return {
+        out: dict[str, Any] = {
             "answer": res.data.answer,
             "suggested_action": res.data.suggested_action,
             "suggested_action_label": res.data.suggested_action_label,
@@ -1518,6 +1532,7 @@ class EmailPipeline:
             "model": res.model,
             "latency_ms": res.latency_ms,
         }
+        return await self._enrich_device_action(out)
 
     # --- Interactive button actions (called by TelegramApprovalChannel) ---
 

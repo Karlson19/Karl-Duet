@@ -145,25 +145,59 @@ def _decode_audio_16k_mono(audio_bytes: bytes) -> Any:
     return pcm.astype(np.float32) / 32768.0
 
 
+def _preprocess_voice_pcm(pcm: Any, sample_rate: int = WHISPER_SAMPLE_RATE) -> Any:
+    """Clean noisy/crowdy mic audio with an 85 Hz high-pass rumble filter and soft RMS normalization."""
+    import numpy as np
+
+    if pcm.size == 0:
+        return pcm
+    x = pcm.astype(np.float32, copy=True)
+    # 1. Remove DC offset
+    x -= float(np.mean(x))
+    # 2. Vectorized 1st-order high-pass filter (~85 Hz) to strip crowd rumble, traffic, AC hum, wind
+    # y[n] = x[n] - lowpass(x)[n] using a short ~180-sample (~11ms) moving average baseline subtraction
+    win = max(1, int(sample_rate / 90))
+    if x.size > win * 2:
+        csum = np.cumsum(np.insert(x, 0, 0.0))
+        mov = (csum[win:] - csum[:-win]) / float(win)
+        pad_left = win // 2
+        pad_right = x.size - mov.size - pad_left
+        baseline = np.pad(mov, (pad_left, max(0, pad_right)), mode="edge")[: x.size]
+        x = x - baseline
+
+    # 3. Gentle RMS speech normalization so distant/quiet voice in a crowd reaches optimal Whisper gain
+    rms = float(np.sqrt(np.mean(x * x)))
+    if rms > 1e-4:
+        target_rms = 0.09
+        gain = min(8.0, max(0.4, target_rms / rms))
+        x = np.tanh(x * gain * 1.15) * 0.92
+    return x.astype(np.float32)
+
+
 def _transcribe_local_sync(audio_bytes: bytes, model_size: str) -> str:
     model = _load_faster_whisper_model(model_size)
-    audio = _decode_audio_16k_mono(audio_bytes)
+    audio = _preprocess_voice_pcm(_decode_audio_16k_mono(audio_bytes))
     if audio.size < WHISPER_SAMPLE_RATE // 4:  # under 0.25 s: nothing to transcribe
         return ""
     segments, _info = model.transcribe(
         audio,
-        beam_size=1,
-        best_of=1,
+        beam_size=3,
+        best_of=2,
         language="en",
         condition_on_previous_text=False,
+        no_speech_threshold=0.55,
+        log_prob_threshold=-0.85,
+        compression_ratio_threshold=2.2,
         vad_filter=True,
         vad_parameters={
-            "min_silence_duration_ms": 400,
-            "speech_pad_ms": 200,
+            "threshold": 0.55,
+            "min_speech_duration_ms": 200,
+            "min_silence_duration_ms": 450,
+            "speech_pad_ms": 250,
         },
         initial_prompt=(
-            "Karl Duet, Jarvis, Ghana, Accra, NALO Solutions, GTBank, Ecobank, CalBank, "
-            "Fidelity, FirstBankGH, Kannel, SMSC, deadend1, Gekpenya, NaloPay."
+            "Hey Jarvis, play Afrobeats on Spotify, book a Bolt ride to Tema, call Mummy on MTN, "
+            "order chicken jollof, directions to East Legon, check emails and calendar."
         ),
     )
     raw_parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]

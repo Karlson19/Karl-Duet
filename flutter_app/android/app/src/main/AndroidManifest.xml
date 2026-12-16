@@ -108,6 +108,7 @@
         <package android:name="com.ubercab.eats"/>
         <package android:name="ee.mtakso.client"/>
         <package android:name="com.ubercab"/>
+        <package android:name="com.yandex.yango"/>
         <package android:name="com.whatsapp"/>
         <package android:name="com.whatsapp.w4b"/>
         <package android:name="com.google.android.youtube"/>

@@ -352,18 +352,23 @@ class EmailBotApi {
 
   // --- Karl Duet v2.0 Power-Up APIs ---
 
-  Future<String> transcribeVoice(Uint8List audioBytes, {String filename = 'voice.m4a'}) async {
+  Future<String> transcribeVoice(Uint8List audioBytes, {String filename = 'voice.wav'}) async {
+    final isWav = audioBytes.length >= 4 &&
+        audioBytes[0] == 0x52 &&
+        audioBytes[1] == 0x49 &&
+        audioBytes[2] == 0x46 &&
+        audioBytes[3] == 0x46;
     final resp = await _client
         .post(
           _uri('/api/voice/transcribe'),
           headers: _headers,
           body: jsonEncode({
             'audio_b64': base64Encode(audioBytes),
-            'filename': filename,
-            'content_type': 'audio/mp4',
+            'filename': isWav ? 'voice.wav' : filename,
+            'content_type': isWav ? 'audio/wav' : 'audio/mp4',
           }),
         )
-        .timeout(const Duration(seconds: 30));
+        .timeout(const Duration(seconds: 35));
     final body = await _decode(resp);
     return (body['text'] ?? '').toString().trim();
   }

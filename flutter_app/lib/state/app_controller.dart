@@ -765,7 +765,10 @@ class AppController extends ChangeNotifier {
       'maps_navigate',
       'maps_search',
       'order_food',
+      'book_ride',
+      'youtube_search',
       'whatsapp_draft',
+      'sms_draft',
       'call_dial',
       'open_app',
     };
@@ -1233,7 +1236,8 @@ class AppController extends ChangeNotifier {
           break;
         }
 
-        // Capture a 5.5-second hands-free voice turn (cancellable cleanly if user taps Stop)
+        var heardSpeech = false;
+        var quietTicks = 0;
         for (var tick = 0;
             (tick < 22 || (_jarvisHolding && tick < 240)) &&
                 !_jarvisEndTurn &&
@@ -1241,6 +1245,18 @@ class AppController extends ChangeNotifier {
                 isRecordingVoice;
             tick++) {
           await Future<void>.delayed(const Duration(milliseconds: 250));
+          if (!_jarvisHolding && tick >= 2) {
+            final lvl = await NativeBridge.getMicLevel();
+            if (lvl >= 0.34) {
+              heardSpeech = true;
+              quietTicks = 0;
+            } else if (heardSpeech && lvl <= 0.18) {
+              quietTicks++;
+              if (quietTicks >= 5) {
+                break;
+              }
+            }
+          }
         }
         if (!jarvisActive) {
           if (isRecordingVoice) await NativeBridge.stopVoiceRecording();

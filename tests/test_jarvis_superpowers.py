@@ -39,9 +39,53 @@ class TestDeviceActionDetection:
         assert r3 is not None
         assert r3["device_action"] == {"type": "open_app", "app": "spotify"}
 
+        # Conversational voice lead-ins & generic "play a song on Spotify"
+        r4 = detect_device_action("Hey Jarvis, can you play a song on Spotify?")
+        assert r4 is not None
+        assert r4["device_action"] == {"type": "spotify_play", "query": "music"}
+
+        r5 = detect_device_action("I want to listen to Sarkodie")
+        assert r5 is not None
+        assert r5["device_action"] == {"type": "spotify_play", "query": "Sarkodie"}
+
+        # YouTube video search takes priority over Spotify when YouTube is mentioned
+        r_yt = detect_device_action("Play Burna Boy live concert on YouTube")
+        assert r_yt is not None
+        assert r_yt["device_action"] == {"type": "youtube_search", "query": "Burna Boy live concert"}
+
         # Must NOT hijack Karl Duet audio briefing commands
         assert detect_device_action("Play my morning briefing") is None
         assert detect_device_action("Play audio brief") is None
+
+    def test_ride_hailing_bolt_uber_yango_and_sms(self) -> None:
+        r_bolt = detect_device_action("Book a ride to Tema on Bolt")
+        assert r_bolt is not None
+        assert r_bolt["device_action"] == {"type": "book_ride", "destination": "Tema", "app": "bolt"}
+
+        r_uber = detect_device_action("Can you call me an Uber to Kotoka Airport?")
+        assert r_uber is not None
+        assert r_uber["device_action"] == {
+            "type": "book_ride",
+            "destination": "Kotoka Airport",
+            "app": "uber",
+        }
+
+        r_yango = detect_device_action("Order a Yango to East Legon")
+        assert r_yango is not None
+        assert r_yango["device_action"] == {"type": "book_ride", "destination": "East Legon", "app": "yango"}
+
+        r_auto = detect_device_action("Book a ride to Accra Mall", ride_app_hint="bolt")
+        assert r_auto is not None
+        assert r_auto["device_action"] == {"type": "book_ride", "destination": "Accra Mall", "app": "bolt"}
+
+        r_sms = detect_device_action("Text Mummy saying I am at the gate")
+        assert r_sms is not None
+        assert r_sms["device_action"] == {
+            "type": "sms_draft",
+            "phone": "",
+            "contact": "Mummy",
+            "text": "I am at the gate",
+        }
 
     def test_media_controls(self) -> None:
         assert detect_device_action("Pause the music")["device_action"] == {  # type: ignore[index]
@@ -244,8 +288,10 @@ class TestDeviceActionDetection:
         # Negative guards: never hijack non-call phrases or work/NOC requests
         assert detect_device_action("Call off the meeting") is None
         assert detect_device_action("Call the API endpoint") is None
-        assert detect_device_action("Call me an Uber") is None
         assert detect_device_action("Did my manager call about the server alert?") is None
+        # "Call me an Uber" now smartly routes to ride-hailing (book_ride), NOT phone call!
+        r_uber_bare = detect_device_action("Call me an Uber")
+        assert r_uber_bare is not None and r_uber_bare["device_action"]["type"] == "book_ride"
 
         r_app = detect_device_action("Open Uber")
         assert r_app is not None

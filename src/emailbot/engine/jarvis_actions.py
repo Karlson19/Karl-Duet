@@ -36,6 +36,12 @@ _FOOD_APPS: dict[str, str] = {
     "jumia food": "glovo",
 }
 
+_RIDE_APPS: dict[str, str] = {
+    "bolt": "bolt",
+    "uber": "uber",
+    "yango": "yango",
+}
+
 _KNOWN_APP_ALIASES: dict[str, str] = {
     "spotify": "spotify",
     "maps": "google maps",
@@ -47,6 +53,7 @@ _KNOWN_APP_ALIASES: dict[str, str] = {
     "uber eats": "uber eats",
     "uber": "uber",
     "bolt": "bolt",
+    "yango": "yango",
     "whatsapp": "whatsapp",
     "youtube": "youtube",
     "youtube music": "youtube music",
@@ -68,6 +75,25 @@ _KNOWN_APP_ALIASES: dict[str, str] = {
     "teams": "teams",
     "zoom": "zoom",
 }
+
+
+def _strip_conversational_prefix(text: str) -> str:
+    """Strip polite/voice lead-ins ('Hey Jarvis, can you please ...', 'I want to ...') so commands match naturally."""
+    s = (text or "").strip()
+    prefix_re = re.compile(
+        r"^(?:(?:hey|ok|okay|yo)\s+)?(?:jarvis|karl\s+duet)[,:.!?\s]*"
+        r"|^(?:please\s+|kindly\s+|just\s+|go\s+ahead\s+and\s+)"
+        r"|^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)"
+        r"|^(?:i\s+(?:want|would\s+like|need)\s+(?:you\s+)?to\s+)"
+        r"|^(?:help\s+me\s+(?:to\s+)?)",
+        re.IGNORECASE,
+    )
+    for _ in range(4):
+        nxt = prefix_re.sub("", s).strip()
+        if nxt == s or not nxt:
+            break
+        s = nxt
+    return s
 
 
 def _clean_tail(text: str) -> str:
@@ -155,11 +181,17 @@ def _parse_clock_time(hour_s: str, min_s: str | None, ampm: str | None) -> tuple
     return hr, mi
 
 
-def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str, Any] | None:
+def detect_device_action(
+    text: str,
+    *,
+    food_app_hint: str = "auto",
+    ride_app_hint: str = "auto",
+) -> dict[str, Any] | None:
     """Detect direct device-control intents and return a full /api/chat response with `device_action`."""
-    raw = (text or "").strip()
-    if not raw or len(raw) > 280:
+    orig_raw = (text or "").strip()
+    if not orig_raw or len(orig_raw) > 280:
         return None
+    raw = _strip_conversational_prefix(orig_raw) or orig_raw
     low = raw.lower().strip()
 
     def _resp(answer: str, action: dict[str, Any], label: str = "") -> dict[str, Any]:
@@ -208,18 +240,37 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
     if re.search(r"\b(?:mute|unmute)\s+(?:the\s+)?(?:volume|music|media|sound)\b", low):
         return _resp("Toggling media mute.", {"type": "media_control", "command": "mute"}, "Media Mute")
 
-    # --- C. Spotify / Play Music ---
+    # --- B2. YouTube Video Search & Play ---
+    m_yt = re.search(
+        r"^(?:play|watch|search\s+youtube\s+for|youtube\s+search|look\s+up)\s+(.+?)\s+(?:on|in)\s+youtube[.?!]*$"
+        r"|^(?:search\s+youtube\s+for|youtube)\s+(.+?)[.?!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_yt:
+        yt_q = _clean_tail(m_yt.group(1) or m_yt.group(2) or "")
+        if yt_q and len(yt_q) >= 2:
+            return _resp(
+                f"Opening YouTube for {yt_q}.",
+                {"type": "youtube_search", "query": yt_q},
+                f"YouTube: {yt_q}",
+            )
+
+    # --- C. Spotify / Play Music (handles "play Burna Boy", "can you play a song on Spotify", "listen to Afrobeats") ---
     # Guard against "play morning brief" / "play audio brief"
     if not re.search(r"\b(?:brief|briefing|summary|voicemail|recording)\b", low):
         m_spot = re.match(
-            r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:play|put\s+on)\s+(.+?)(?:\s+on\s+spotify)?[.?!]*$",
+            r"^(?:(?:spotify\s+)?(?:play(?:\s+me)?|put\s+on)|listen\s+to)\s+(.+?)(?:\s+(?:on|in|from)\s+spotify)?[.?!]*$",
             raw,
             re.IGNORECASE,
         )
         if m_spot:
             q = _clean_tail(m_spot.group(1))
-            q = re.sub(r"^(?:some|a|the)\s+", "", q, flags=re.IGNORECASE).strip()
             q = re.sub(r"\s+(?:on|in|from)\s+spotify$", "", q, flags=re.IGNORECASE).strip()
+            q = re.sub(r"^(?:me\s+)?(?:some|a|an|the|any)\s+", "", q, flags=re.IGNORECASE).strip()
+            q = re.sub(r"^(?:song|songs|track|tracks|music)\s+(?:by|from|called)\s+", "", q, flags=re.IGNORECASE).strip()
+            if q.lower() in {"song", "songs", "track", "tracks", "good song", "nice song", "something", "good music"}:
+                q = "music"
             if q and len(q) >= 2 and q.lower() not in {"it", "that", "this"}:
                 if q.lower() == "spotify":
                     return _resp(
@@ -232,6 +283,40 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
                     {"type": "spotify_play", "query": q},
                     f"Spotify: {q}",
                 )
+
+    # --- C2. Book a Ride (Bolt / Uber / Yango) ---
+    # Checked BEFORE food ordering and phone calls so "book a ride to Tema on Bolt" / "call me an Uber to Airport" work!
+    m_ride_to = re.search(
+        r"\b(?:book|order|get|request|call|hail|take|schedule)\s+(?:me\s+)?(?:a\s+|an\s+)?"
+        r"(?:(bolt|uber|yango)(?:\s+(?:ride|car|cab|taxi))?|(?:ride|cab|taxi|car))\s+to\s+(.+?)"
+        r"(?:\s+(?:on|with|via|using)\s+(bolt|uber|yango))?[.?!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ride_to and "bolt food" not in low and "uber eats" not in low:
+        dest = _clean_tail(m_ride_to.group(2) or "")
+        dest = re.sub(r"\s+(?:on|with|via|using)\s+(?:bolt|uber|yango)$", "", dest, flags=re.IGNORECASE).strip()
+        app_raw = (m_ride_to.group(1) or m_ride_to.group(3) or "").lower().strip()
+        chosen_ride = _RIDE_APPS.get(app_raw, ride_app_hint or "auto")
+        if dest and len(dest) >= 2:
+            app_label = chosen_ride.title() if chosen_ride != "auto" else "your ride app"
+            return _resp(
+                f"Opening {app_label} to book a ride to {dest}. Confirm pickup and fare when ready.",
+                {"type": "book_ride", "destination": dest, "app": chosen_ride},
+                f"Ride to {dest}",
+            )
+    m_ride_bare = re.match(
+        r"^(?:book|order|get|request|call|hail)\s+(?:me\s+)?(?:a\s+|an\s+)?(bolt|uber|yango)(?:\s+ride)?[.?!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ride_bare and "bolt food" not in low and "uber eats" not in low:
+        chosen_ride = _RIDE_APPS.get(m_ride_bare.group(1).lower(), "bolt")
+        return _resp(
+            f"Opening {chosen_ride.title()} to book your ride.",
+            {"type": "book_ride", "destination": "", "app": chosen_ride},
+            f"Open {chosen_ride.title()}",
+        )
 
     # --- D. Google Maps Directions / Turn-by-Turn Navigation ---
     m_nav = re.search(
@@ -360,6 +445,31 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
                         {"type": "whatsapp_draft", "phone": "", "contact": contact, "text": msg_body},
                         f"WhatsApp {contact}",
                     )
+
+    # --- I2. Pre-filled SMS / Text Message (by Phone Number OR Contact Name) ---
+    m_sms = re.search(
+        r"\b(?:send\s+(?:an?\s+)?(?:sms|text(?:\s+message)?)\s+to|text|sms)\s+([+\d][\d\s-]{6,16}|[A-Za-z][A-Za-z0-9 .'-]{1,36}?)\s+(?:saying|that|:)\s*(.+)$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_sms and "whatsapp" not in low:
+        target = _clean_tail(m_sms.group(1))
+        msg_body = _clean_tail(m_sms.group(2))
+        if msg_body:
+            if re.fullmatch(r"[+\d][\d\s-]{6,16}", target):
+                clean_num = re.sub(r"[^\d+]", "", target)
+                return _resp(
+                    f"Opening SMS draft to {clean_num}. Tap send when ready.",
+                    {"type": "sms_draft", "phone": clean_num, "contact": "", "text": msg_body},
+                    "SMS Draft",
+                )
+            contact = re.sub(r"^(?:my\s+)", "", target, flags=re.IGNORECASE).strip()
+            if contact and len(contact.split()) <= 4:
+                return _resp(
+                    f"Opening SMS draft to {contact}. Tap send when ready.",
+                    {"type": "sms_draft", "phone": "", "contact": contact, "text": msg_body},
+                    f"SMS {contact}",
+                )
 
     # --- J. Place a Phone Call (by Number OR Contact Name, Dual-SIM & Hands-Free!) ---
     call_target = ""
