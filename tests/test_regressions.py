@@ -462,3 +462,54 @@ def test_filler_scrubber_handles_whisper_spellings_and_restarts() -> None:
     # real words that merely start like fillers survive
     assert clean("the error is in the hmac header") == "The error is in the hmac header"
     assert clean("check the mmap and ohm readings") == "Check the mmap and ohm readings"
+
+
+# --- "What's the time?" must always get the instant clock answer ------------------------------
+
+@pytest.mark.parametrize("question", [
+    "What's the time?", "what’s the time", "whats the time", "What time is it?", "Time please",
+    "Do you know the time?", "Current time", "Hey Jarvis, what time is it in London?", "what's the date",
+    "what date is it today", "Can you check the time", "Quick one, what's the time?", "um what's the time",
+])
+async def test_time_questions_get_the_clock_not_the_llm(db: Database, question: str) -> None:
+    from emailbot.llm.models import AgentChatResult  # noqa: F401  (LLM must not be called)
+
+    pipeline, _ = _pipeline(db, FakeMailProvider())
+    pipeline.llm.generate_structured = AsyncMock(side_effect=AssertionError("LLM called for a time question"))
+    res = await pipeline.chat_with_agent(question)
+    assert res["provider"] == "jarvis_clock"
+    assert res["answer"].startswith("It's ")
+
+
+@pytest.mark.parametrize("question", [
+    "What time is the meeting?", "what time did the boss email me", "what's the timeline for the fix",
+    "how much time do we have", "is it time to escalate",
+])
+def test_time_lookalikes_still_go_to_the_llm(question: str) -> None:
+    from emailbot.engine.jarvis_tools import is_time_query
+
+    assert not is_time_query(question)
+
+
+def test_world_zone_matches_whole_words_only() -> None:
+    from emailbot.engine.jarvis_tools import answer_live_time
+
+    assert "London" in answer_live_time("what time is it in london")["answer"]
+    # 'uk' / 'usa' inside other words must not switch the zone
+    assert "Accra" in answer_live_time("what's the time, Jarvis? my usage report is late")["answer"]
+
+
+async def test_llm_chat_context_includes_current_local_time(db: Database) -> None:
+    from emailbot.llm.models import AgentChatResult, LLMCallResult
+
+    pipeline, _ = _pipeline(db, FakeMailProvider())
+    seen: dict[str, str] = {}
+
+    async def _fake_generate(*, system_prompt: str, user_prompt: str, **_k: Any) -> LLMCallResult:
+        seen["prompt"] = system_prompt + user_prompt
+        return LLMCallResult(data=AgentChatResult(answer="About 3 hours."), provider="fake", model="m", latency_ms=1)
+
+    pipeline.llm.generate_structured = _fake_generate  # type: ignore[method-assign]
+    res = await pipeline.chat_with_agent("how long until 6pm?")
+    assert res["answer"] == "About 3 hours."
+    assert "Current local time:" in seen["prompt"]

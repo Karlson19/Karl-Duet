@@ -90,14 +90,32 @@ class PlannedScheduleResult(BaseModel):
 
 # --- Intent Detectors ---
 
+_WAKE_PREFIX_RE = re.compile(r"^(?:(?:hey|ok|okay|yo)\s+)?(?:jarvis|karl\s+duet)\b[\s,:.!?-]*")
+_TIME_CORE = (
+    r"(?:what(?:'?s|\s+is)\s+the\s+(?:current\s+|exact\s+|local\s+)?time"
+    r"|what\s+time\s+(?:is\s+it|it\s+is)"
+    r"|(?:can|could)\s+you\s+(?:tell\s+me|check)\s+(?:what\s+)?the\s+time(?:\s+is)?"
+    r"|(?:tell|give)\s+me\s+the\s+time"
+    r"|(?:do\s+you\s+)?(?:know|have|got)\s+(?:what\s+)?the\s+time(?:\s+is)?"
+    r"|check\s+the\s+time|time\s+check|(?:the\s+)?current\s+time|(?:the\s+)?time\s+please|time\s+now"
+    r"|what(?:'?s|\s+is)\s+(?:the\s+|today'?s\s+)?date|what\s+date\s+is\s+(?:it|today)"
+    r"|what\s+day\s+is\s+(?:it|today)|what(?:'?s|\s+is)\s+the\s+day\s+today)"
+)
+_TIME_SUFFIX = r"(?:\s+(?:right\s+)?now|\s+today|\s+please|\s+in\s+[a-z][a-z .'-]{1,30})*"
+# The question must END the sentence, so "what time is the meeting?" or "what time did Eric
+# email?" still go to the LLM instead of getting the clock.
+_TIME_QUERY_RE = re.compile(rf"(?:^|[,.!?;]\s*|\bjarvis\s+|\b(?:so|ok|okay|hey|um|uh|please)\s+){_TIME_CORE}{_TIME_SUFFIX}$")
+
+
+def _normalize_spoken(text: str) -> str:
+    low = (text or "").lower().replace("\u2019", "'").replace("\u2018", "'").strip()
+    low = _WAKE_PREFIX_RE.sub("", low)
+    low = re.sub(r"[\s?!.]+$", "", low)
+    return re.sub(r"\s+", " ", low)
+
+
 def is_time_query(text: str) -> bool:
-    low = (text or "").lower().strip()
-    return bool(
-        re.search(
-            r"\b(what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+the\s+time|what\s+time\s+is\s+it|what(?:'s|\s+is)?\s+today'?s?\s+date|what\s+day\s+is\s+it)\b",
-            low,
-        )
-    )
+    return bool(_TIME_QUERY_RE.search(_normalize_spoken(text)))
 
 
 def is_weather_query(text: str) -> bool:
@@ -141,7 +159,7 @@ def answer_live_time(query: str, *, default_tz: str = "Africa/Accra", now: datet
     tz_name = default_tz
     place_label = "Accra (GMT)"
     for key, (zname, lbl) in WORLD_ZONES.items():
-        if key in low:
+        if re.search(rf"\b{re.escape(key)}\b", low):  # whole words: 'uk' must not match 'kumasi'-style words
             tz_name = zname
             place_label = lbl
             break

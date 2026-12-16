@@ -25,6 +25,25 @@ const String _kCompileToken = String.fromEnvironment(
   defaultValue: '',
 );
 
+/// Lower-cases a spoken command, straightens curly quotes, drops a leading "Jarvis," and
+/// trailing punctuation, so the command patterns below can require a whole-sentence match.
+String voiceCommandText(String spoken) {
+  var t = spoken.toLowerCase().replaceAll('’', "'").trim();
+  t = t.replaceFirst(RegExp(r"^(?:(?:hey|ok|okay)\s+)?jarvis\b[\s,:.!?-]*"), '');
+  t = t.replaceFirst(RegExp(r'[\s.!?,]+$'), '');
+  return t.replaceAll(RegExp(r'[,;:]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+final jarvisExitCommand = RegExp(
+    r"^(?:(?:ok(?:ay)?|alright|thanks?|thank\s+you)\s+)*(?:stop|exit|goodbye|bye|done|that'?s\s+all|that\s+will\s+be\s+all|i'?m\s+done|stop\s+(?:listening|jarvis))(?:\s+jarvis)?(?:\s+thanks?|\s+thank\s+you)?$");
+final jarvisSendCommand = RegExp(
+    r"^(?:yes\s+|ok(?:ay)?\s+)?(?:please\s+)?(?:send|approve(?:\s+and\s+send)?)(?:\s+(?:it|that|the\s+(?:reply|draft|email)))?(?:\s+now)?(?:\s+please)?$");
+final jarvisCancelCommand = RegExp(
+    r"^(?:no\s+)?(?:please\s+)?(?:cancel|discard)(?:\s+(?:it|that|the\s+(?:reply|draft|email)))?(?:\s+please)?$");
+final jarvisMarkAllReadCommand = RegExp(
+    r"^(?:please\s+)?mark\s+(?:all|everything)(?:\s+(?:my\s+)?(?:emails?|mail|inbox))?\s+(?:as\s+)?read(?:\s+please)?$");
+final jarvisSyncCommand = RegExp(r"^(?:please\s+)?(?:sync|refresh|check)\s+(?:my\s+|the\s+)?inbox(?:\s+now)?(?:\s+please)?$");
+
 class AppController extends ChangeNotifier {
   late final EmailBotApi api;
   final NotificationService notifications = NotificationService();
@@ -468,9 +487,17 @@ class AppController extends ChangeNotifier {
 
   // --- Claude Duet Agent Chat ---
 
-  Future<void> sendChatMessage(String text) async {
+  static const _kEmptyAnswer = "Sorry, I didn't get an answer for that. Try asking again.";
+  static const _kBusyAnswer = 'Still working on your last question. Give me a second.';
+  static const _kOfflineAnswer = "I couldn't reach your server just now. Try again in a moment.";
+
+  /// Asks Jarvis and returns the answer it showed, or null if a previous question is still running.
+  /// [speakReply]: null follows the Auto-Speak setting; voice questions pass true (voice in, voice
+  /// out), and callers that speak the answer themselves (Jarvis mode, wake word) pass false.
+  Future<String?> sendChatMessage(String text, {bool? speakReply}) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty || isChatThinking) return;
+    if (trimmed.isEmpty || isChatThinking) return null;
+    final speak = speakReply ?? ttsAutoSpeak;
 
     final historyPayload = chatTurns.map((t) => t.toHistoryJson()).toList();
     chatTurns.add(ChatTurn(role: 'user', text: trimmed));
@@ -483,7 +510,8 @@ class AppController extends ChangeNotifier {
           ((resp['highlights'] as List?) ?? const []).map((e) => e.toString()).toList();
       final prov = (resp['provider'] ?? '').toString();
       final ms = (resp['latency_ms'] as num?)?.toInt();
-      final answerText = (resp['answer'] ?? '').toString();
+      final rawAnswer = (resp['answer'] ?? '').toString().trim();
+      final answerText = rawAnswer.isEmpty ? _kEmptyAnswer : rawAnswer; // never a silent blank reply
       chatTurns.add(
         ChatTurn(
           role: 'assistant',
@@ -494,9 +522,8 @@ class AppController extends ChangeNotifier {
           providerTag: prov.isNotEmpty ? '$prov${ms != null ? ' · ${ms}ms' : ''}' : '',
         ),
       );
-      if (ttsAutoSpeak && answerText.isNotEmpty) {
-        NativeBridge.speak(answerText);
-      }
+      if (speak) NativeBridge.speak(answerText);
+      return answerText;
     } catch (e) {
       chatTurns.add(
         ChatTurn(
@@ -504,6 +531,8 @@ class AppController extends ChangeNotifier {
           text: 'Could not reach the agent right now: $e',
         ),
       );
+      if (speak) NativeBridge.speak(_kOfflineAnswer);
+      return _kOfflineAnswer;
     } finally {
       isChatThinking = false;
       notifyListeners();
@@ -618,9 +647,12 @@ class AppController extends ChangeNotifier {
   Future<String> stopVoiceAndAskDuet() async {
     final text = await stopVoiceAndTranscribe();
     if (text == null || text.isEmpty) {
+      NativeBridge.speak("I didn't catch that.");
       return 'No speech captured — hold mic and speak clearly.';
     }
-    await sendChatMessage(text);
+    // You asked out loud, so the answer is spoken even with Auto-Speak off
+    final answer = await sendChatMessage(text, speakReply: true);
+    if (answer == null) NativeBridge.speak(_kBusyAnswer);
     return text;
   }
 
@@ -889,15 +921,11 @@ class AppController extends ChangeNotifier {
           continue;
         }
         emptyTurns = 0;
-        final low = spoken.toLowerCase();
+        final low = voiceCommandText(spoken);
         jarvisSubtitle = 'Heard: "$spoken"';
         notifyListeners();
 
-        if (low.contains('stop') ||
-            low.contains('exit') ||
-            low.contains('goodbye') ||
-            low.contains('that\'s all') ||
-            low == 'done') {
+        if (jarvisExitCommand.hasMatch(low)) {
           jarvisPhase = 'speaking';
           notifyListeners();
           await NativeBridge.speakAndWait('Standing by. Have a smooth shift.');
@@ -906,20 +934,21 @@ class AppController extends ChangeNotifier {
 
         // Fast hands-free voice shortcuts!
         String replyToSpeak;
-        if (low.contains('mark all') && low.contains('read')) {
+        // Shortcuts fire only when the whole sentence IS the command: "who's the sender?" used to
+        // match 'send' and approve the first pending reply.
+        if (jarvisMarkAllReadCommand.hasMatch(low)) {
           replyToSpeak = await markInboxRead(scope: 'all_inbox');
-        } else if (low.contains('sync') && low.contains('inbox')) {
+        } else if (jarvisSyncCommand.hasMatch(low)) {
           replyToSpeak = await triggerManualPoll();
-        } else if (low.contains('cancel') && pending.isNotEmpty) {
+        } else if (jarvisCancelCommand.hasMatch(low) && pending.isNotEmpty) {
           replyToSpeak = await cancelAction(pending.first.id);
-        } else if (low.contains('send') && pending.isNotEmpty) {
+        } else if (jarvisSendCommand.hasMatch(low) && pending.isNotEmpty) {
           replyToSpeak = await sendAction(pending.first.id);
         } else if (low.startsWith('watch ') || low.contains('watch mission')) {
           final m = await createWatchMission(instruction: spoken);
           replyToSpeak = 'Watch mission activated: ${m.title}.';
         } else {
-          await sendChatMessage(spoken);
-          replyToSpeak = chatTurns.isNotEmpty ? chatTurns.last.text : 'Done.';
+          replyToSpeak = await sendChatMessage(spoken, speakReply: false) ?? _kBusyAnswer;
         }
 
         if (!jarvisActive) break;
@@ -1173,8 +1202,7 @@ class AppController extends ChangeNotifier {
       } else if (cmdLow.contains('mark all') && cmdLow.contains('read')) {
         reply = await markInboxRead(scope: 'all_inbox');
       } else {
-        await sendChatMessage(command);
-        reply = chatTurns.isNotEmpty ? chatTurns.last.text : 'Done.';
+        reply = await sendChatMessage(command, speakReply: false) ?? _kBusyAnswer;
       }
       wakeWordStatus = reply;
       jarvisSubtitle = reply;

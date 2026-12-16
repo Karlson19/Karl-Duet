@@ -1333,7 +1333,13 @@ class EmailPipeline:
         paused = await self.is_paused()
         quiet = await self.is_watch_quiet()
 
+        try:
+            local_now = utc_now().astimezone(ZoneInfo(self.settings.timezone))
+        except Exception:
+            local_now = utc_now()
         lines: list[str] = [
+            # The model has no clock of its own: give it one for "how long until 6pm"-style questions
+            f"Current local time: {local_now.strftime('%A %d %B %Y, %I:%M %p')} ({self.settings.timezone})",
             f"User: {self.settings.user_email} | VIP Auto-Ack: {self.settings.vip_auto_ack_enabled} | Paused: {paused} | Watch Quiet: {quiet}",
             f"Today Metrics (UTC): {metrics}",
         ]
