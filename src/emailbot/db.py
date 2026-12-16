@@ -709,6 +709,52 @@ class Database:
         await self.conn.execute(f"UPDATE pending_actions SET {cols} WHERE id = ?", params)
         await self.conn.commit()
 
+    async def transition_pending_action(
+        self,
+        action_id: str,
+        *,
+        from_statuses: set[str] | frozenset[str] | tuple[str, ...],
+        to_status: str,
+        **fields: Any,
+    ) -> bool:
+        """Atomically move an action to ``to_status`` only if it is still in ``from_statuses``.
+
+        Returns True if this caller won the transition. Use it before any side effect
+        (sending, deleting a draft) so a Telegram tap, the Flutter app, and the delayed-ack
+        ticker can never act on the same action twice.
+        """
+        allowed = {"draft_id", "draft_body", "send_after", "expires_at", "kind"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates["status"] = to_status
+        updates["updated_at"] = utc_now_iso()
+        statuses = list(from_statuses)
+        if not statuses:
+            return False
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        placeholders = ",".join("?" for _ in statuses)
+        cur = await self.conn.execute(
+            f"UPDATE pending_actions SET {cols} WHERE id = ? AND status IN ({placeholders})",
+            [*updates.values(), action_id, *statuses],
+        )
+        won = cur.rowcount == 1
+        await cur.close()
+        await self.conn.commit()
+        return won
+
+    async def recover_interrupted_sends(self) -> list[PendingAction]:
+        """Flag actions left in 'sending' by a crash/restart as 'failed' (we can't know if Gmail sent them)."""
+        async with self.conn.execute(
+            "SELECT * FROM pending_actions WHERE status = 'sending'"
+        ) as cur:
+            stuck = [self._row_to_pending(r) for r in await cur.fetchall()]
+        if stuck:
+            await self.conn.execute(
+                "UPDATE pending_actions SET status = 'failed', updated_at = ? WHERE status = 'sending'",
+                (utc_now_iso(),),
+            )
+            await self.conn.commit()
+        return stuck
+
     async def list_due_delayed_acks(self, now: datetime | None = None) -> list[PendingAction]:
         ts = (now or utc_now()).isoformat(timespec="seconds")
         async with self.conn.execute(
@@ -761,11 +807,19 @@ class Database:
         if expired:
             ids = [a.id for a in expired]
             placeholders = ",".join("?" for _ in ids)
+            # Re-check status in the UPDATE so an action claimed for sending in the meantime is never overwritten
             await self.conn.execute(
-                f"UPDATE pending_actions SET status = 'expired', updated_at = ? WHERE id IN ({placeholders})",
+                f"UPDATE pending_actions SET status = 'expired', updated_at = ? "
+                f"WHERE id IN ({placeholders}) AND status IN ('pending', 'editing')",
                 [ts, *ids],
             )
             await self.conn.commit()
+            async with self.conn.execute(
+                f"SELECT id FROM pending_actions WHERE id IN ({placeholders}) AND status = 'expired'",
+                ids,
+            ) as cur:
+                really_expired = {r["id"] for r in await cur.fetchall()}
+            expired = [a for a in expired if a.id in really_expired]
         return expired
 
     async def list_actions_with_active_drafts(self) -> list[PendingAction]:

@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from emailbot import __version__
 from emailbot.config import RulesConfig, Settings, save_rules
-from emailbot.engine.pipeline import EmailPipeline
+from emailbot.engine.pipeline import EmailPipeline, RevisionUnavailableError
 from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio_groq
 from emailbot.logging_setup import get_logger
 from emailbot.mail.report_formatter import format_structured_report
@@ -399,7 +399,10 @@ def create_api_app(
         ok, msg = await pipeline.begin_edit(action_id)
         if not ok:
             raise HTTPException(status_code=404 if "not found" in msg.lower() else 409, detail=msg)
-        updated = await pipeline.apply_edit_instruction(action_id, body.instruction)
+        try:
+            updated = await pipeline.apply_edit_instruction(action_id, body.instruction)
+        except RevisionUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
         if not updated:
             raise HTTPException(status_code=409, detail="Failed to apply revision.")
         return {"action": dataclasses.asdict(updated)}

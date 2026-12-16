@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import random
 import uuid
@@ -115,6 +116,18 @@ KV_SHIFT_MODE = "shift_mode"  # on_shift | night_watch | off_shift | pto
 KV_SHIFT_OFF_SINCE = "shift_off_since"
 KV_RESOLVED_INCIDENTS = "resolved_incidents_json"
 
+# Pending-action statuses a user (or the ticker) may still act on
+OPEN_ACTION_STATUSES = frozenset({"pending", "editing"})
+
+
+def _h(val: object) -> str:
+    """Escape email-derived text for Telegram HTML alerts (a stray '<' would make Telegram reject the alert)."""
+    return html.escape(str(val if val is not None else ""), quote=False)
+
+
+class RevisionUnavailableError(RuntimeError):
+    """Raised when a draft revision can't be produced (all LLMs down); the draft is left unchanged."""
+
 
 def compute_followup_remind_at(
     acked_at: datetime,
@@ -157,6 +170,8 @@ class EmailPipeline:
         self.llm = llm
         self.approvals: ApprovalChannel = approvals or NullApprovalChannel()
         self.events: EventBus = events or EventBus()
+        # Message IDs currently being processed; stops two overlapping polls handling the same email.
+        self._in_flight: set[str] = set()
 
     def reload_rules(self, new_rules: RulesConfig) -> None:
         self.rules = new_rules
@@ -393,9 +408,26 @@ class EmailPipeline:
         now: datetime | None = None,
     ) -> str:
         """Process a single incoming message. Returns a short action code."""
-        if await self.db.is_processed(msg.id):
+        # Claim synchronously (no await between check and add) so a concurrent caller backs off.
+        if msg.id in self._in_flight:
             return "already_processed"
+        self._in_flight.add(msg.id)
+        try:
+            if await self.db.is_processed(msg.id):
+                return "already_processed"
+            return await self._process_message_claimed(
+                msg, is_bootstrap_backlog=is_bootstrap_backlog, now=now
+            )
+        finally:
+            self._in_flight.discard(msg.id)
 
+    async def _process_message_claimed(
+        self,
+        msg: EmailMessage,
+        *,
+        is_bootstrap_backlog: bool = False,
+        now: datetime | None = None,
+    ) -> str:
         stage0 = classify_stage0(msg, self.settings, self.rules)
         await self.db.increment_daily_counter("emails_seen")
 
@@ -618,9 +650,9 @@ class EmailPipeline:
             # Never lose a boss email even if every LLM provider is down!
             log.error("vip_llm_exhausted", message_id=msg.id, error=str(exc))
             await self.approvals.notify_system_alert(
-                f"🚨 <b>VIP email from {msg.from_name or msg.from_email}</b>\n"
-                f"<b>Subject:</b> {msg.subject}\n"
-                f"<b>Snippet:</b> {(msg.snippet or sanitized.text)[:300]}\n\n"
+                f"🚨 <b>VIP email from {_h(msg.from_name or msg.from_email)}</b>\n"
+                f"<b>Subject:</b> {_h(msg.subject)}\n"
+                f"<b>Snippet:</b> {_h((msg.snippet or sanitized.text)[:300])}\n\n"
                 f"⚠️ All LLM providers failed — please reply directly in Gmail!"
             )
             await self.db.mark_processed(
@@ -977,51 +1009,57 @@ class EmailPipeline:
         outcomes: list[str] = []
         due_actions = await self.db.list_due_delayed_acks(now=now)
         for action in due_actions:
-            if await self.is_paused(now=now):
-                await self.db.update_pending_action(action.id, status="kept_draft")
-                await self.approvals.update_action_card(
-                    action, "⏸️ Auto-ack skipped (bot paused) — kept in Gmail Drafts."
-                )
-                outcomes.append(f"{action.id}:paused")
-                continue
-
-            if await self.db.get_daily_counter("auto_sends") >= self.settings.max_auto_sends_per_day:
-                await self.db.update_pending_action(action.id, status="kept_draft")
-                await self.approvals.update_action_card(
-                    action, "🛑 Daily auto-send limit reached — kept in Gmail Drafts."
-                )
-                outcomes.append(f"{action.id}:daily_cap")
-                continue
-
-            # Critical safeguard: check if user manually replied during the 90-240s delay!
-            if not action.message_id.startswith("sim_") and await self.mail.has_user_replied_after(
-                action.thread_id, action.message_id, self.settings.user_email
+            # Claim the action before anything else: a concurrent "Send now" / Cancel / Edit tap
+            # from Telegram or the app then sees status 'sending' and backs off (no double send).
+            if not await self.db.transition_pending_action(
+                action.id, from_statuses={"pending"}, to_status="sending"
             ):
-                if action.draft_id and not self.settings.dry_run:
-                    await self.mail.delete_draft(action.draft_id)
-                await self.db.update_pending_action(action.id, status="aborted_user_replied")
-                await self.approvals.update_action_card(
-                    action, "✋ Auto-ack aborted — you already replied in this thread."
+                outcomes.append(f"{action.id}:claimed_elsewhere")
+                continue
+
+            try:
+                if await self.is_paused(now=now):
+                    await self.db.update_pending_action(action.id, status="kept_draft")
+                    await self.approvals.update_action_card(
+                        action, "⏸️ Auto-ack skipped (bot paused) — kept in Gmail Drafts."
+                    )
+                    outcomes.append(f"{action.id}:paused")
+                    continue
+
+                if await self.db.get_daily_counter("auto_sends") >= self.settings.max_auto_sends_per_day:
+                    await self.db.update_pending_action(action.id, status="kept_draft")
+                    await self.approvals.update_action_card(
+                        action, "🛑 Daily auto-send limit reached — kept in Gmail Drafts."
+                    )
+                    outcomes.append(f"{action.id}:daily_cap")
+                    continue
+
+                # Critical safeguard: check if user manually replied during the 90-240s delay!
+                if not action.message_id.startswith("sim_") and await self.mail.has_user_replied_after(
+                    action.thread_id, action.message_id, self.settings.user_email
+                ):
+                    if action.draft_id and not self.settings.dry_run:
+                        await self.mail.delete_draft(action.draft_id)
+                    await self.db.update_pending_action(action.id, status="aborted_user_replied")
+                    await self.approvals.update_action_card(
+                        action, "✋ Auto-ack aborted — you already replied in this thread."
+                    )
+                    await self.db.record_audit(
+                        "vip_auto_ack_aborted_user_replied", action.message_id, action.thread_id, {"id": action.id}
+                    )
+                    outcomes.append(f"{action.id}:aborted_user_replied")
+                    continue
+            except Exception as exc:
+                # Pre-send check failed (e.g. Gmail hiccup): release the claim so the next tick retries.
+                log.warning("delayed_ack_precheck_failed", action_id=action.id, error=str(exc))
+                await self.db.transition_pending_action(
+                    action.id, from_statuses={"sending"}, to_status="pending"
                 )
-                await self.db.record_audit(
-                    "vip_auto_ack_aborted_user_replied", action.message_id, action.thread_id, {"id": action.id}
-                )
-                outcomes.append(f"{action.id}:aborted_user_replied")
+                outcomes.append(f"{action.id}:retry_later")
                 continue
 
             try:
                 sent_msg_id = await self._send_action(action)
-                await self.db.increment_daily_counter("auto_sends")
-                if action.vip_email:
-                    await self.db.increment_thread_ack(action.thread_id, action.vip_email)
-                await self.db.update_pending_action(action.id, status="sent", draft_id="")
-                await self.approvals.update_action_card(action, "✅ Auto-Ack Sent")
-                await self.db.record_audit(
-                    "vip_auto_ack_sent", action.message_id, action.thread_id, {"id": action.id, "sent_id": sent_msg_id}
-                )
-                await self._register_vip_followup(action, sent_msg_id, now=now)
-                self.events.publish("action_updated", {"action_id": action.id, "status": "sent"})
-                outcomes.append(f"{action.id}:sent")
             except Exception as exc:
                 log.error("delayed_ack_send_failed", action_id=action.id, error=str(exc))
                 await self.db.update_pending_action(action.id, status="failed")
@@ -1029,7 +1067,36 @@ class EmailPipeline:
                     action, f"❌ Auto-ack failed to send ({exc}) — check Gmail Drafts."
                 )
                 outcomes.append(f"{action.id}:failed")
+                continue
+
+            # Record the send first so a later bookkeeping error can never mark a delivered reply as failed.
+            await self.db.update_pending_action(action.id, status="sent", draft_id="")
+            outcomes.append(f"{action.id}:sent")
+            try:
+                await self.db.increment_daily_counter("auto_sends")
+                if action.vip_email:
+                    await self.db.increment_thread_ack(action.thread_id, action.vip_email)
+                await self.approvals.update_action_card(action, "✅ Auto-Ack Sent")
+                await self.db.record_audit(
+                    "vip_auto_ack_sent", action.message_id, action.thread_id, {"id": action.id, "sent_id": sent_msg_id}
+                )
+                await self._register_vip_followup(action, sent_msg_id, now=now)
+                self.events.publish("action_updated", {"action_id": action.id, "status": "sent"})
+            except Exception as exc:
+                log.error("delayed_ack_post_send_bookkeeping_failed", action_id=action.id, error=str(exc))
         return outcomes
+
+    async def recover_interrupted_sends(self) -> int:
+        """On startup, surface any reply whose send was cut off by a restart so you can check Gmail."""
+        stuck = await self.db.recover_interrupted_sends()
+        for action in stuck:
+            await self.approvals.update_action_card(
+                action, "⚠️ Bot restarted mid-send — check Gmail Sent/Drafts before resending."
+            )
+            self.events.publish("action_updated", {"action_id": action.id, "status": "failed"})
+        if stuck:
+            log.warning("interrupted_sends_recovered", count=len(stuck), ids=[a.id for a in stuck])
+        return len(stuck)
 
     async def expire_stale_actions(self, now: datetime | None = None) -> int:
         expired = await self.db.expire_stale_pending_actions(now=now)
@@ -1342,18 +1409,33 @@ class EmailPipeline:
         cc_list = [x.strip() for x in action.cc.split(",") if x.strip()]
         return await self.mail.send_reply(stub, action.draft_body, to_email=action.recipient, cc_emails=cc_list)
 
+    async def _already_handled_note(self, action_id: str) -> str:
+        current = await self.db.get_pending_action(action_id)
+        return f"Already {current.status}." if current else "Action not found."
+
     async def approve_and_send(self, action_id: str) -> str:
         action = await self.db.get_pending_action(action_id)
         if not action:
             return "Action not found."
-        if action.status not in {"pending", "editing"}:
-            return f"Already {action.status}."
+        prev_status = action.status
+        # Atomic claim: only one of Telegram / app / delayed-ack ticker can ever send this action.
+        if not await self.db.transition_pending_action(
+            action.id, from_statuses=OPEN_ACTION_STATUSES, to_status="sending"
+        ):
+            return await self._already_handled_note(action.id)
 
-        sent_msg_id = await self._send_action(action)
+        try:
+            sent_msg_id = await self._send_action(action)
+        except Exception:
+            # Release the claim so the user can retry the send.
+            await self.db.transition_pending_action(
+                action.id, from_statuses={"sending"}, to_status=prev_status
+            )
+            raise
+        await self.db.update_pending_action(action.id, status="sent", draft_id="")
         if action.vip_email:
             await self.db.increment_thread_ack(action.thread_id, action.vip_email)
         await self.db.increment_daily_counter("manual_approved_sends")
-        await self.db.update_pending_action(action.id, status="sent", draft_id="")
         await self.approvals.update_action_card(action, "✅ Sent")
         await self.db.record_audit("action_sent_by_user", action.message_id, action.thread_id, {"id": action.id, "sent_id": sent_msg_id})
         if action.kind == "vip_delayed_ack" and action.vip_email:
@@ -1365,10 +1447,11 @@ class EmailPipeline:
         action = await self.db.get_pending_action(action_id)
         if not action:
             return "Action not found."
-        if action.status not in {"pending", "editing"}:
-            return f"Already {action.status}."
         new_status = "cancelled" if action.kind == "vip_delayed_ack" else "kept_draft"
-        await self.db.update_pending_action(action.id, status=new_status)
+        if not await self.db.transition_pending_action(
+            action.id, from_statuses=OPEN_ACTION_STATUSES, to_status=new_status
+        ):
+            return await self._already_handled_note(action.id)
         banner = (
             "✖️ Auto-ack cancelled — kept in Gmail Drafts."
             if new_status == "cancelled"
@@ -1381,11 +1464,19 @@ class EmailPipeline:
         action = await self.db.get_pending_action(action_id)
         if not action:
             return "Action not found."
-        if action.status not in {"pending", "editing"}:
-            return f"Already {action.status}."
+        prev_status = action.status
+        if not await self.db.transition_pending_action(
+            action.id, from_statuses=OPEN_ACTION_STATUSES, to_status="discarded"
+        ):
+            return await self._already_handled_note(action.id)
         if action.draft_id and not self.settings.dry_run:
-            await self.mail.delete_draft(action.draft_id)
-        await self.db.update_pending_action(action.id, status="discarded")
+            try:
+                await self.mail.delete_draft(action.draft_id)
+            except Exception:
+                await self.db.transition_pending_action(
+                    action.id, from_statuses={"discarded"}, to_status=prev_status
+                )
+                raise
         await self.approvals.update_action_card(action, "🗑️ Draft discarded.")
         return "🗑️ Draft deleted."
 
@@ -1393,10 +1484,15 @@ class EmailPipeline:
         action = await self.db.get_pending_action(action_id)
         if not action:
             return False, "Action not found."
-        if action.status not in {"pending", "editing"}:
-            return False, f"Already {action.status}."
         # Switching status to 'editing' immediately halts any pending auto-ack countdown!
-        await self.db.update_pending_action(action.id, status="editing", kind="approval_draft", send_after=None)
+        if not await self.db.transition_pending_action(
+            action.id,
+            from_statuses=OPEN_ACTION_STATUSES,
+            to_status="editing",
+            kind="approval_draft",
+            send_after=None,
+        ):
+            return False, await self._already_handled_note(action.id)
         await self.approvals.update_action_card(
             action, "✏️ Auto-send paused. Reply in this chat with your edit instruction (or prefix with `raw:` to set exact text)."
         )
@@ -1428,8 +1524,14 @@ class EmailPipeline:
                 revised = clean_generated_reply(
                     res.data.reply_text, self.rules.persona.forbidden_phrases
                 )
-            except AllLLMProvidersExhaustedError:
-                revised = text_in
+            except AllLLMProvidersExhaustedError as exc:
+                # Never turn the user's *instruction* into the email body. Leave the draft untouched
+                # (still in 'editing') so they can retry or set exact text with `raw:`.
+                log.warning("draft_revision_llm_unavailable", action_id=action.id, error=str(exc))
+                raise RevisionUnavailableError(
+                    "AI is offline, so your draft is unchanged. "
+                    "Reply with `raw: <exact text>` to set the text yourself, or try again later."
+                ) from exc
 
         if not revised:
             revised = action.draft_body
@@ -1625,7 +1727,7 @@ class EmailPipeline:
         msg = await self.mail.get_message(message_id)
         if msg is None:
             raise LookupError("Message not found in mailbox.")
-        to_email = (to_override or "").strip() or resolve_safe_reply_recipient(msg)[0]
+        to_email = (to_override or "").strip() or resolve_safe_reply_recipient(msg)
         if not to_email:
             raise ValueError("Could not determine safe reply recipient.")
 
@@ -2002,7 +2104,7 @@ class EmailPipeline:
             )
             if not res["ok"] and fail_streak == 2:
                 err_label = res["error"] or f"HTTP {res['status_code']}"
-                msg = f"🔴 ENDPOINT DOWN: {ep['name']} ({ep['url']}) — {err_label} ({res['latency_ms']}ms)"
+                msg = f"🔴 ENDPOINT DOWN: {_h(ep['name'])} ({_h(ep['url'])}) — {_h(err_label)} ({res['latency_ms']}ms)"
                 await self.approvals.notify_system_alert(msg)
                 self.events.publish(
                     "email_processed",
@@ -2018,7 +2120,7 @@ class EmailPipeline:
                     },
                 )
             elif res["ok"] and prev_status == "down":
-                msg = f"🟢 ENDPOINT RECOVERED: {ep['name']} ({ep['url']}) — HTTP {res['status_code']} ({res['latency_ms']}ms)"
+                msg = f"🟢 ENDPOINT RECOVERED: {_h(ep['name'])} ({_h(ep['url'])}) — HTTP {res['status_code']} ({res['latency_ms']}ms)"
                 await self.approvals.notify_system_alert(msg)
                 self.events.publish("monitor_recovered", {"id": ep["id"], "name": ep["name"]})
 
@@ -2227,9 +2329,9 @@ class EmailPipeline:
 
                 sig = "outage_storm" if m.get("action_mode") in {"alert_storm", "draft_escalation"} else "vip_boss"
                 alert_msg = (
-                    f"🎯 <b>WATCH MISSION TRIGGERED:</b> {m['title']}\n"
-                    f"<b>Match ({hits}/{min_hits}):</b> {reason}\n"
-                    f"<b>From:</b> {msg.from_name or msg.from_email}"
+                    f"🎯 <b>WATCH MISSION TRIGGERED:</b> {_h(m['title'])}\n"
+                    f"<b>Match ({hits}/{min_hits}):</b> {_h(reason)}\n"
+                    f"<b>From:</b> {_h(msg.from_name or msg.from_email)}"
                 )
                 await self.approvals.notify_system_alert(alert_msg)
                 self.events.publish(
@@ -2315,7 +2417,7 @@ class EmailPipeline:
                                 str(m["id"]), summary=reason, message_id=str(b.get("latest_message_id") or "")
                             )
                             if trig:
-                                await self.approvals.notify_system_alert(f"🎯 <b>WATCH MISSION:</b> {reason}")
+                                await self.approvals.notify_system_alert(f"🎯 <b>WATCH MISSION:</b> {_h(reason)}")
                                 self.events.publish("mission_triggered", {"id": m["id"], "title": m["title"], "reason": reason})
                             break
         except Exception as exc:
@@ -2616,7 +2718,7 @@ class EmailPipeline:
             if -5.0 <= delta_m <= 30.0:
                 await self.db.mark_ops_event_reminded(str(ev["id"]))
                 await self.approvals.notify_system_alert(
-                    f"⏰ <b>OPS DEADLINE IN {max(0, int(delta_m))}m:</b> {ev['title']} ({ev['entity']})"
+                    f"⏰ <b>OPS DEADLINE IN {max(0, int(delta_m))}m:</b> {_h(ev['title'])} ({_h(ev['entity'])})"
                 )
                 self.events.publish(
                     "followup_nudged",
@@ -2689,7 +2791,7 @@ class EmailPipeline:
         brief = await self.get_preshift_brief(now=now)
         await self.db.set_kv(KV_LAST_PRESHIFT_DATE, today_str)
         await self.approvals.notify_system_alert(
-            f"🌅 <b>06:45 PRE-SHIFT 'BEAT THE BOSS' BRIEF ({brief['local_label']})</b>\n"
+            f"🌅 <b>06:45 PRE-SHIFT 'BEAT THE BOSS' BRIEF ({_h(brief['local_label'])})</b>\n"
             f"Overnight: <b>{brief['overnight_total']}</b> mails · <b>{brief['open_incidents_count']}</b> open incidents · "
             f"<b>{brief['open_commitments_count']}</b> owed replies\n\n"
             f"<i>Ready-to-send morning update is waiting in Karl Duet!</i>"
@@ -2828,8 +2930,8 @@ class EmailPipeline:
             await self.db.set_kv(kv_key, utc_now_iso())
             await self.approvals.notify_system_alert(
                 f"🔥 <b>BOSS SLA SILENCE WARNING ({item['minutes_waiting']}m)</b>\n"
-                f"<b>Waiting:</b> {item['person']}\n"
-                f"<b>Subject:</b> {item['subject'][:75]}\n"
+                f"<b>Waiting:</b> {_h(item['person'])}\n"
+                f"<b>Subject:</b> {_h(item['subject'][:75])}\n"
                 f"<i>Open Karl Duet → SLA Radar to send a 1-tap interim update before they chase you!</i>"
             )
             self.events.publish(
@@ -2882,8 +2984,8 @@ class EmailPipeline:
         for t in due:
             await self.db.mark_personal_task_reminded(str(t["id"]))
             await self.approvals.notify_system_alert(
-                f"⏰ <b>JARVIS REMINDER:</b> {t['title']}\n"
-                f"<i>Category: {t.get('category', 'personal')} · Priority: {t.get('priority', 'normal')}</i>"
+                f"⏰ <b>JARVIS REMINDER:</b> {_h(t['title'])}\n"
+                f"<i>Category: {_h(t.get('category', 'personal'))} · Priority: {_h(t.get('priority', 'normal'))}</i>"
             )
             self.events.publish(
                 "followup_nudged",

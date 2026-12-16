@@ -7,10 +7,12 @@ with a strict single-user chat_id allowlist.
 from __future__ import annotations
 
 import html
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -22,6 +24,7 @@ from telegram.ext import (
 
 from emailbot.config import Settings
 from emailbot.db import Database, FollowUpItem, PendingAction
+from emailbot.engine.pipeline import RevisionUnavailableError
 from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio_groq
 from emailbot.logging_setup import get_logger
 
@@ -33,6 +36,23 @@ log = get_logger(__name__)
 
 def _esc(val: str) -> str:
     return html.escape(str(val or ""), quote=False)
+
+
+# Tags Telegram's HTML mode understands; stripped (not every <...>) so "Name <a@b.com>" survives
+_TG_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|span|tg-spoiler|blockquote)(?:\s[^>]*)?>",
+    re.IGNORECASE,
+)
+
+
+def html_to_plain(text: str) -> str:
+    """Convert Telegram-HTML text to plain text for the parse-error fallback."""
+    return html.unescape(_TG_TAG_RE.sub("", text))
+
+
+def _is_parse_error(exc: BadRequest) -> bool:
+    low = str(exc).lower()
+    return "parse entities" in low or "unsupported start tag" in low or "can't find end" in low
 
 
 class TelegramApprovalChannel:
@@ -114,6 +134,21 @@ class TelegramApprovalChannel:
 
     # --- Outbound notifications ---
 
+    async def _send_html(self, text: str, **kwargs: Any) -> Any:
+        """Send HTML; if Telegram rejects the markup, resend as plain text so the alert still arrives."""
+        assert self._app is not None
+        try:
+            return await self._app.bot.send_message(
+                chat_id=self.chat_id, text=text, parse_mode=ParseMode.HTML, **kwargs
+            )
+        except BadRequest as exc:
+            if not _is_parse_error(exc):
+                raise
+            log.warning("telegram_html_rejected_resending_plain", error=str(exc))
+            return await self._app.bot.send_message(
+                chat_id=self.chat_id, text=html_to_plain(text), **kwargs
+            )
+
     async def notify_noc_alert(
         self,
         *,
@@ -135,10 +170,8 @@ class TelegramApprovalChannel:
             f"<b>Preview:</b> {_esc(snippet[:260])}"
             f"{sup_line}"
         )
-        await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        await self._send_html(
+            text,
             disable_web_page_preview=True,
             disable_notification=(tier != "act_now"),
         )
@@ -170,10 +203,8 @@ class TelegramApprovalChannel:
                 ],
             ]
         )
-        msg = await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        msg = await self._send_html(
+            text,
             reply_markup=kb,
             disable_web_page_preview=True,
         )
@@ -206,10 +237,8 @@ class TelegramApprovalChannel:
                 ],
             ]
         )
-        msg = await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        msg = await self._send_html(
+            text,
             reply_markup=kb,
             disable_web_page_preview=True,
             disable_notification=(urgency != "act_now"),
@@ -255,10 +284,8 @@ class TelegramApprovalChannel:
                 ]
             ]
         )
-        await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        await self._send_html(
+            text,
             reply_markup=kb,
             disable_web_page_preview=True,
         )
@@ -266,20 +293,16 @@ class TelegramApprovalChannel:
     async def notify_morning_brief(self, html_text: str) -> None:
         if not self._app:
             return
-        await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=html_text,
-            parse_mode=ParseMode.HTML,
+        await self._send_html(
+            html_text,
             disable_web_page_preview=True,
         )
 
     async def notify_system_alert(self, text: str) -> None:
         if not self._app:
             return
-        await self._app.bot.send_message(
-            chat_id=self.chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        await self._send_html(
+            text,
             disable_web_page_preview=True,
         )
 
@@ -640,7 +663,10 @@ class TelegramApprovalChannel:
         editing = await self.db.find_editing_action_for_chat(self.chat_id)
         if editing is not None:
             await update.message.reply_text("✏️ Revising draft...")
-            await self.pipeline.apply_edit_instruction(editing.id, instruction)
+            try:
+                await self.pipeline.apply_edit_instruction(editing.id, instruction)
+            except RevisionUnavailableError as exc:
+                await update.message.reply_text(f"⚠️ {exc}")
             return
         # Full 2-Way Pocket Jarvis mode!
         await self._reply_with_jarvis(update, instruction)

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
+import json
 import signal
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
@@ -21,13 +24,17 @@ from emailbot.engine.pipeline import EmailPipeline
 from emailbot.events import EventBus
 from emailbot.llm.router import FreeLLMRouter
 from emailbot.logging_setup import configure_logging, get_logger
-from emailbot.mail.base import MailAuthError
+from emailbot.mail.base import EmailMessage, MailAuthError
 from emailbot.mail.gmail import GmailProvider
 
 log = get_logger(__name__)
 
 KV_GMAIL_CURSOR = "gmail_history_id"
+KV_RETRY_QUEUE = "message_retry_queue"
 DRAFT_CLEANUP_INTERVAL_SECONDS = 1800.0
+# A message that keeps failing is retried on the next polls, then surfaced to you as an alert.
+MAX_MESSAGE_ATTEMPTS = 3
+MAX_RETRY_QUEUE = 50
 
 
 def _touch_heartbeat(path: Path) -> None:
@@ -58,10 +65,10 @@ class EmailBotRunner:
         if settings.ntfy_url:
             channels.append(NtfyNotificationChannel(settings))
 
-        if len(channels) > 1:
+        if channels:
+            # Always fan out through the composite, even for a single channel: it isolates
+            # channel errors so a Telegram outage or rejected message can never abort an email.
             self.approvals: ApprovalChannel = CompositeApprovalChannel(channels)
-        elif len(channels) == 1:
-            self.approvals = channels[0]
         else:
             self.approvals = NullApprovalChannel()
 
@@ -80,6 +87,8 @@ class EmailBotRunner:
         self._stop_event = asyncio.Event()
         self._auth_alert_sent = False
         self._uvicorn_server: uvicorn.Server | None = None
+        # Serializes the background poller and app-triggered /api/poll so they never overlap.
+        self._poll_lock = asyncio.Lock()
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -87,7 +96,15 @@ class EmailBotRunner:
             self._uvicorn_server.should_exit = True
 
     async def poll_once(self) -> int:
-        """Run one incremental Gmail poll cycle and process all new messages."""
+        """Run one incremental Gmail poll cycle and process all new messages.
+
+        Safe to call from the background loop and the API at the same time: callers queue
+        behind one lock, so the same new email is never handled twice.
+        """
+        async with self._poll_lock:
+            return await self._poll_once_locked()
+
+    async def _poll_once_locked(self) -> int:
         cursor = await self.db.get_kv(KV_GMAIL_CURSOR)
         is_bootstrap = cursor is None
 
@@ -101,18 +118,34 @@ class EmailBotRunner:
             log.error("gmail_auth_failure", error=str(exc))
             if not self._auth_alert_sent:
                 await self.approvals.notify_system_alert(
-                    f"🔐 <b>Gmail OAuth Error</b>\n{exc}\n\n"
+                    f"🔐 <b>Gmail OAuth Error</b>\n{html.escape(str(exc), quote=False)}\n\n"
                     "Please re-run <code>python scripts/auth_gmail.py</code>."
                 )
                 self._auth_alert_sent = True
             return 0
 
-        processed_count = 0
-        for msg in messages:
+        # Emails that failed on earlier polls go first; the history cursor has already moved past them.
+        retry_queue = await self._load_retry_queue()
+        retry_msgs: list[EmailMessage] = []
+        for mid in list(retry_queue):
             try:
-                outcome = await self.pipeline.process_message(
-                    msg, is_bootstrap_backlog=is_bootstrap
-                )
+                retry_msg = await self.mail.get_message(mid)
+            except Exception as exc:
+                log.warning("message_retry_fetch_failed", message_id=mid, error=str(exc))
+                continue  # stays queued; try again next poll
+            if retry_msg is None:
+                retry_queue.pop(mid, None)  # gone from the mailbox
+                continue
+            retry_msgs.append(retry_msg)
+        new_msgs = [m for m in messages if m.id not in retry_queue]
+
+        processed_count = 0
+        for msg in [*retry_msgs, *new_msgs]:
+            entry = retry_queue.get(msg.id)
+            backlog = bool(entry["bootstrap"]) if entry else is_bootstrap
+            try:
+                outcome = await self.pipeline.process_message(msg, is_bootstrap_backlog=backlog)
+                retry_queue.pop(msg.id, None)
                 if outcome != "already_processed":
                     processed_count += 1
                     log.info(
@@ -121,15 +154,66 @@ class EmailBotRunner:
                         sender=msg.from_email,
                         subject=msg.subject[:80],
                         outcome=outcome,
+                        retried=entry is not None,
                     )
             except Exception as exc:
                 log.exception("message_processing_error", message_id=msg.id, error=str(exc))
+                await self._record_processing_failure(retry_queue, msg, exc, bootstrap=backlog)
 
+        await self._save_retry_queue(retry_queue)
         if new_cursor:
             await self.db.set_kv(KV_GMAIL_CURSOR, new_cursor)
 
         _touch_heartbeat(self.settings.health_file_path)
         return processed_count
+
+    async def _load_retry_queue(self) -> dict[str, dict[str, Any]]:
+        raw = await self.db.get_kv(KV_RETRY_QUEUE)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    async def _save_retry_queue(self, queue: dict[str, dict[str, Any]]) -> None:
+        if queue:
+            await self.db.set_kv(KV_RETRY_QUEUE, json.dumps(queue))
+        elif await self.db.get_kv(KV_RETRY_QUEUE) is not None:
+            await self.db.delete_kv(KV_RETRY_QUEUE)
+
+    async def _record_processing_failure(
+        self,
+        queue: dict[str, dict[str, Any]],
+        msg: EmailMessage,
+        exc: Exception,
+        *,
+        bootstrap: bool,
+    ) -> None:
+        """Queue a failed email for retry; after MAX_MESSAGE_ATTEMPTS (or a full queue) alert the user."""
+        entry = queue.get(msg.id) or {"attempts": 0, "bootstrap": bootstrap}
+        entry["attempts"] = int(entry.get("attempts", 0)) + 1
+        give_up = entry["attempts"] >= MAX_MESSAGE_ATTEMPTS or (
+            msg.id not in queue and len(queue) >= MAX_RETRY_QUEUE
+        )
+        if not give_up:
+            queue[msg.id] = entry
+            return
+        queue.pop(msg.id, None)
+        await self.approvals.notify_system_alert(
+            f"⚠️ <b>EmailBot couldn't process an email</b> (tried {entry['attempts']}×)\n"
+            f"<b>From:</b> {html.escape(msg.from_name or msg.from_email, quote=False)}\n"
+            f"<b>Subject:</b> {html.escape(msg.subject[:120], quote=False)}\n"
+            f"<b>Error:</b> {html.escape(f'{type(exc).__name__}: {exc}'[:200], quote=False)}\n\n"
+            "Please handle it directly in Gmail."
+        )
+        await self.db.record_audit(
+            "message_processing_gave_up",
+            msg.id,
+            msg.thread_id,
+            {"attempts": entry["attempts"], "error": str(exc)[:300]},
+        )
 
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -246,6 +330,7 @@ class EmailBotRunner:
             )
 
             await self.approvals.start()
+            await self.pipeline.recover_interrupted_sends()
 
             if self.run_once:
                 await self.poll_once()

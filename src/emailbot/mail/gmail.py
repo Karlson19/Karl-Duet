@@ -7,6 +7,7 @@ import base64
 import os
 from datetime import datetime, timezone
 from email.message import EmailMessage as StdEmailMessage
+from email.mime.text import MIMEText
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import Any
