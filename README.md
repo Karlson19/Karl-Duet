@@ -5,7 +5,7 @@
 # Karl Duet
 
 **Self-hosted 24/7 AI NOC email assistant, VIP auto-ack guard & Siri-style voice Jarvis.**  
-Built for high-volume operations inboxes — running **100% on free LLM tiers** and **local open-source Whisper STT**.
+Built for high-volume operations inboxes, running **100% on free LLM tiers** and **local open-source Whisper STT**.
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Flutter](https://img.shields.io/badge/Flutter-Android%20%7C%20Linux%20%7C%20Web-02569B?logo=flutter&logoColor=white)](flutter_app)
@@ -22,13 +22,13 @@ Built for high-volume operations inboxes — running **100% on free LLM tiers** 
 
 ## Why Karl Duet?
 
-Operations and NOC engineers get buried under **hundreds to thousands of automated alerts every day** — while a single 7:00 AM `@mention` from your manager hidden inside a routine report thread can ruin your morning if you miss it.
+Operations and NOC engineers get buried under **hundreds to thousands of automated alerts every day**, while a single 7:00 AM `@mention` from your manager hidden inside a routine report thread can ruin your morning if you miss it.
 
 Karl Duet solves this for **\$0/month** on any Linux laptop or free-tier VPS:
 
 - **Zero-token local triage:** Crushes 90%+ of routine monitoring noise (`3 NOC FYI`) locally in Python with **0 LLM calls**, while firing instant alerts for real incidents (`1 NOC Act now`) and deduplicated pings for `2 NOC Watch`.
-- **Never miss your boss or a client:** Detects human replies *inside* automated report threads, drafts a 1–2 sentence acknowledgment in **your real writing voice**, waits a randomized 90–240s human delay with 1-tap cancel/edit, and aborts automatically if you already replied manually.
-- **Hands-free Siri-style Voice Jarvis:** Talk directly to your inbox, calendar, weather, news, and shift tasks from Android (animated `JarvisOrb` overlay + `"Hey Jarvis"` wake word) or **2-way Telegram Voice Notes** — transcribed 100% locally via `SYSTRAN/faster-whisper` + Silero VAD.
+- **Never miss your boss or a client:** Detects human replies *inside* automated report threads, drafts a 1-2 sentence acknowledgment in **your real writing voice**, waits a randomized 90-240s human delay with 1-tap cancel/edit, and aborts automatically if you already replied manually.
+- **Hands-free Siri-style Voice Jarvis:** Talk directly to your inbox, calendar, weather, news, and shift tasks from Android (animated `JarvisOrb` overlay + `"Hey Jarvis"` wake word) or **2-way Telegram Voice Notes**, transcribed 100% locally via `SYSTRAN/faster-whisper` + Silero VAD.
 
 ---
 
@@ -58,16 +58,16 @@ flowchart LR
 
 | Area | What's Included |
 | :--- | :--- |
-| **NOC & War-Room Intelligence** | • **3-Tier Local Classifier** (`1 NOC Act now`, `2 NOC Watch`, `3 NOC FYI`) using **0 tokens**<br>• **Per-Message Human-in-Thread Detection** — never mutes a whole thread when a human `@mentions` you inside an automated report<br>• **Root-Cause Blast-Radius Correlator** + **1-Tap RCA Post-Mortem** (WhatsApp & Email ready)<br>• **Predictive Slow-Bleed & Velocity Spike Radar** + **Autonomous Plain-English Watch Missions**<br>• **WhatsApp-Clean Report Formatter** & **1-Tap Branded PNG Share Cards** for messy HTML tables<br>• **Live HTTP Endpoint Monitor** & **Maintenance Shield / Ops Deadlines** |
-| **Boss Protection & Speed** | • **Personal Writing DNA** learned locally from your Sent folder (`scripts/learn_style.py`)<br>• **Human-Delay VIP Auto-Ack** (90–240s countdown, atomic race-free claim, auto-cancels if you reply manually)<br>• **Attachment & Screenshot Vision Brain** — reads `CSV`, `XLSX`, `DOCX`, `PDF`, `TXT/LOG`, and error screenshots automatically before drafting<br>• **"What Do I Do Next?" AI Troubleshooting Playbook** with interactive checklist & findings reply writer<br>• **Boss SLA & Silence Radar** + **Follow-Up Nudges** + **1-Tap Interim Update**<br>• **One-Thumb Speed Triage Swipe Deck** & **1-Tap End-of-Day Wrap-Up** |
-| **Voice Jarvis & Personal OS** | • **Siri-Style Full-Screen Voice Overlay** (`JarvisOrb` with tap-to-talk, press-and-hold, live mic meter, tap-to-interrupt, swipe-down dismiss)<br>• **Always-Active `"Hey Jarvis"` Wake Word** (Android `SpeechRecognizer`, single mic-owner state machine, background pause, echo prevention)<br>• **Local Open-Source STT (`faster-whisper` + Silero VAD)** — 0 cloud STT cost, ignores pauses, scrubs `"errrrm"`, `"hmmmmm"`, `"uh"`, `"um"`, and stutters<br>• **Live World Tools (0 API keys):** Exact local/world time, live rain & weather forecast (Open-Meteo), trending Ghana news (RSS), and Smart Schedule Planner<br>• **One-Tap Google Calendar** (PKCE loopback sign-in right from the phone app — meetings feed into Jarvis & Morning Brief)<br>• **Long-Term Memory Vault**, **Auto-Mined Tribal Brain ("Who Owns What")**, **Personal Reminders**, and **2-Way Telegram Voice/Text Jarvis** |
+| **NOC & War-Room Intelligence** | • **3-Tier Local Classifier** (`1 NOC Act now`, `2 NOC Watch`, `3 NOC FYI`) using **0 tokens**<br>• **Per-Message Human-in-Thread Detection:** never mutes a whole thread when a human `@mentions` you inside an automated report<br>• **Root-Cause Blast-Radius Correlator** + **1-Tap RCA Post-Mortem** (WhatsApp & Email ready)<br>• **Predictive Slow-Bleed & Velocity Spike Radar** + **Autonomous Plain-English Watch Missions**<br>• **WhatsApp-Clean Report Formatter** & **1-Tap Branded PNG Share Cards** for messy HTML tables<br>• **Live HTTP Endpoint Monitor** & **Maintenance Shield / Ops Deadlines** |
+| **Boss Protection & Speed** | • **Personal Writing DNA** learned locally from your Sent folder (`scripts/learn_style.py`)<br>• **Human-Delay VIP Auto-Ack** (90-240s countdown, atomic race-free claim, auto-cancels if you reply manually)<br>• **Attachment & Screenshot Vision Brain:** reads `CSV`, `XLSX`, `DOCX`, `PDF`, `TXT/LOG`, and error screenshots automatically before drafting<br>• **"What Do I Do Next?" AI Troubleshooting Playbook** with interactive checklist & findings reply writer<br>• **Boss SLA & Silence Radar** + **Follow-Up Nudges** + **1-Tap Interim Update**<br>• **One-Thumb Speed Triage Swipe Deck** & **1-Tap End-of-Day Wrap-Up** |
+| **Voice Jarvis & Personal OS** | • **Siri-Style Full-Screen Voice Overlay** (`JarvisOrb` with tap-to-talk, press-and-hold, live mic meter, tap-to-interrupt, swipe-down dismiss)<br>• **Always-Active `"Hey Jarvis"` Wake Word** (Android `SpeechRecognizer`, single mic-owner state machine, background pause, echo prevention)<br>• **Local Open-Source STT (`faster-whisper` + Silero VAD):** 0 cloud STT cost, ignores pauses, scrubs `"errrrm"`, `"hmmmmm"`, `"uh"`, `"um"`, and stutters<br>• **Live World Tools (0 API keys):** Exact local/world time, live rain & weather forecast (Open-Meteo), trending Ghana news (RSS), and Smart Schedule Planner<br>• **One-Tap Google Calendar** (PKCE loopback sign-in right from the phone app, feeding meetings into Jarvis & Morning Brief)<br>• **Long-Term Memory Vault**, **Auto-Mined Tribal Brain ("Who Owns What")**, **Personal Reminders**, and **2-Way Telegram Voice/Text Jarvis** |
 | **Safety & Privacy** | • **Prompt-Injection Defenses:** Strips hidden CSS (`display:none`, `font-size:0`), HTML comments, and bidi/zero-width tricks<br>• **Local PII Redaction:** Masks phone numbers, IPv4 addresses, API keys, and case IDs before cloud LLM calls<br>• **Verified `From:` Lock:** Replies can only target the verified original sender (never hijacked by email body instructions)<br>• **Safe Defaults:** Starts with `VIP_AUTO_ACK_ENABLED=false` and `AUTO_ARCHIVE_FYI=false`; atomic DB locking prevents duplicate sends |
 
 ---
 
 ## 10-Provider Free LLM Failover Pool
 
-Just paste one or more free API keys into `.env` — every configured provider automatically joins the failover chain, discovers its best available chat models from `/models` (cached 12h), and tracks rate-limit cooldowns **per key** (supporting comma-separated key pools like `GROQ_API_KEY=key1,key2`):
+Just paste one or more free API keys into `.env`. Every configured provider automatically joins the failover chain, discovers its best available chat models from `/models` (cached 12h), and tracks rate-limit cooldowns **per key** (supporting comma-separated key pools like `GROQ_API_KEY=key1,key2`):
 
 | Provider | Env Variable | Free Tier Notes | Signup |
 | :--- | :--- | :--- | :--- |
@@ -108,7 +108,7 @@ Edit `config/rules.yaml` to set `persona.display_name` and your manager's email 
 ### 2. Authorize Gmail (One-Time Local Bootstrap)
 1. Open [Google Cloud Console](https://console.cloud.google.com) → create a project → enable **Gmail API**.
 2. Configure **OAuth consent screen**:
-   - **Google Workspace work account:** Choose **Internal** *(recommended — skips verification and tokens don't expire every 7 days)*.
+   - **Google Workspace work account:** Choose **Internal** *(recommended: skips verification and tokens don't expire every 7 days)*.
    - **Personal `@gmail.com`:** Choose **External**, add yourself as a test user, then switch Publishing Status to **In Production**.
 3. Go to **Credentials → Create Credentials → OAuth client ID → Desktop app**, download the JSON, and save it to `data/credentials.json`.
 4. Bootstrap your refresh token once:
@@ -149,7 +149,7 @@ docker compose exec ollama ollama pull qwen2.5:7b
 
 ## Flutter App (Android · Linux · Web)
 
-The companion app ([flutter_app/](flutter_app/)) gives you the live **Radar**, **War-Room**, **Duet AI**, **Siri-style Jarvis Voice Overlay**, **Feed**, **Approval Queue**, **Rules Studio**, and **System** console — plus Android lock-screen watchdog alerts and a Home Screen widget.
+The companion app ([flutter_app/](flutter_app/)) gives you the live **Radar**, **War-Room**, **Duet AI**, **Siri-style Jarvis Voice Overlay**, **Feed**, **Approval Queue**, **Rules Studio**, and **System** console, plus Android lock-screen watchdog alerts and a Home Screen widget.
 
 ```bash
 cd flutter_app
@@ -163,7 +163,7 @@ EMAILBOT_URL="https://your-server-url:8443" ../scripts/run_flutter.sh apk
 ```
 
 ### One-Tap Google Calendar Setup
-Once the server is running and the phone app is connected, open **System → Connections → Google Calendar → Connect**. The app uses a local loopback PKCE flow in your phone's real browser—no Cloud Console URLs or keys to copy-paste.
+Once the server is running and the phone app is connected, open **System → Connections → Google Calendar → Connect**. The app uses a local loopback PKCE flow in your phone's real browser, with no Cloud Console URLs or keys to copy-paste.
 
 > **Security Warning:** Never commit or publicly share compiled APKs or desktop bundles built with `--dart-define=EMAILBOT_TOKEN=...`, as the token is compiled into the binary.
 
@@ -181,7 +181,7 @@ Send any **voice note** or **plain-English message** directly to your bot, or us
 | `/status` | Bot health, pause/quiet state, today's metrics, active LLM cooldowns |
 | `/brief` | On-demand NOC Morning Brief (includes today's Google Calendar meetings if connected) |
 | `/eod` | 1-tap End-of-Day Wrap-Up summary (WhatsApp/Slack ready) |
-| `/sla` | Boss SLA & Silence Radar — threads waiting on your update |
+| `/sla` | Boss SLA & Silence Radar: threads waiting on your update |
 | `/who <topic>` | Query Auto-Mined Tribal Brain ("who usually handles GTBank / testbed?") |
 | `/remember <fact>` | Save a permanent fact to Jarvis's Long-Term Memory Vault |
 | `/memories` | List stored Jarvis memories |
