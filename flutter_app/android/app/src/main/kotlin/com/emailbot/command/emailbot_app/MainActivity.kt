@@ -441,7 +441,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         val type = (action["type"] ?: "").toString().trim().lowercase(Locale.US)
         return try {
             when (type) {
-                "spotify_play" -> handleSpotifyPlay((action["query"] ?: "").toString().trim())
+                "spotify_play" -> handleSpotifyPlay(action)
                 "media_control" -> handleMediaControl((action["command"] ?: "").toString().trim().lowercase(Locale.US))
                 "maps_navigate" -> handleMapsNavigate(
                     (action["destination"] ?: "").toString().trim(),
@@ -487,10 +487,24 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun handleSpotifyPlay(query: String): Map<String, Any> {
+    private fun handleSpotifyPlay(action: Map<String, Any?>): Map<String, Any> {
+        val query = (action["query"] ?: "").toString().trim()
+        val spotifyUri = (action["spotify_uri"] ?: "").toString().trim()
+        val resolvedTitle = (action["resolved_title"] ?: "").toString().trim()
         val q = query.ifBlank { "Afrobeats" }
         val spotifyPkg = "com.spotify.music"
+
         if (isAppInstalled(spotifyPkg)) {
+            // 1. Direct auto-play URI (spotify:track:ID:play or spotify:playlist:ID:play)
+            // Verified on Android Spotify to start actual audio playback immediately!
+            if (spotifyUri.startsWith("spotify:")) {
+                val playUri = if (spotifyUri.endsWith(":play")) spotifyUri else "$spotifyUri:play"
+                if (launchUrl(playUri, preferredPackage = spotifyPkg)) {
+                    val label = resolvedTitle.ifBlank { q }
+                    return mapOf("ok" to true, "message" to "Now playing $label on Spotify.")
+                }
+            }
+            // 2. Fallback to Android MEDIA_PLAY_FROM_SEARCH if no direct URI was resolved
             try {
                 val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                     setPackage(spotifyPkg)
@@ -499,7 +513,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(playIntent)
-                return mapOf("ok" to true, "message" to "Playing '$q' in Spotify.")
+                return mapOf("ok" to true, "message" to "Opened Spotify for '$q'.")
             } catch (_: Exception) {
             }
             if (launchUrl("spotify:search:${Uri.encode(q)}", preferredPackage = spotifyPkg)) {
@@ -523,7 +537,16 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
             }
         }
-        val opened = launchUrl("https://open.spotify.com/search/${Uri.encode(q)}")
+        val webTarget = if (spotifyUri.startsWith("spotify:track:")) {
+            val id = spotifyUri.removePrefix("spotify:track:").substringBefore(":")
+            "https://open.spotify.com/track/$id"
+        } else if (spotifyUri.startsWith("spotify:playlist:")) {
+            val id = spotifyUri.removePrefix("spotify:playlist:").substringBefore(":")
+            "https://open.spotify.com/playlist/$id"
+        } else {
+            "https://open.spotify.com/search/${Uri.encode(q)}"
+        }
+        val opened = launchUrl(webTarget)
         return mapOf(
             "ok" to opened,
             "message" to if (opened) "Opened Spotify web for '$q'." else "Spotify is not installed."

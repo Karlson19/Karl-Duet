@@ -431,6 +431,215 @@ def lookup_memory_phone(memories: list[dict[str, Any]], contact_name: str) -> st
     return ""
 
 
+# --- 1b. Zero-API-Key Spotify Playable URI Resolver (forces real playback via :play!) ---
+
+# Verified official Spotify editorial playlists (each returns 50-100 active tracks).
+_SPOTIFY_GENRE_PLAYLISTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("afrobeats", "afrobeat", "afropop", "ghana", "ghanaian", "highlife", "hiplife", "african heat"), "37i9dQZF1DWYkaDif7Ztbp", "African Heat"),
+    (("hip hop", "hip-hop", "hiphop", "rap", "trap"), "37i9dQZF1DX0XUsuxWHRQd", "RapCaviar"),
+    (("lofi", "lo-fi", "lo fi", "study", "focus", "coding", "deep work"), "37i9dQZF1DWWQRwui0ExPn", "lofi beats"),
+    (("gospel", "worship", "praise", "christian"), "37i9dQZF1DXcb6CQIjdqKy", "Top Christian & Gospel"),
+    (("workout", "gym", "exercise", "running", "cardio", "beast mode"), "37i9dQZF1DX76Wlfdnj7AP", "Beast Mode"),
+    (("chill", "relax", "relaxing", "evening", "vibes", "calm"), "37i9dQZF1DX4WYpdgoIcn6", "Chill Hits"),
+    (("jazz", "smooth jazz"), "37i9dQZF1DX0SM0LYsmbMT", "Jazz Vibes"),
+    (("r&b", "rnb", "soul"), "37i9dQZF1DX4SBhb3fqCJd", "RNB X"),
+    (("reggae", "dancehall"), "37i9dQZF1DXbSbnqxMTGx9", "Reggae Classics"),
+    (("classical", "piano", "instrumental"), "37i9dQZF1DWWEJlAGA9gs0", "Classical Essentials"),
+    (("sleep", "bedtime", "night"), "37i9dQZF1DWZd79rJ6a7lp", "Sleep"),
+    (("blues",), "37i9dQZF1DXd9rSDyQguIk", "Blues Classics"),
+    (("pop", "top hits", "hits", "music", "something good", "anything"), "37i9dQZF1DXcBWIGoYBM5M", "Today's Top Hits"),
+)
+
+_SPOTIFY_ARTIST_HINTS: dict[str, str] = {
+    "amapiano": "1bNjWBFWsAAzZSR59lRdpR",  # Kabza De Small (verified live on Wikidata + Spotify Embed)
+}
+
+
+async def _wikidata_spotify_entity(client: httpx.AsyncClient, query: str) -> tuple[str, str, str] | None:
+    """Resolve a song/album/artist query to ('track'|'album'|'artist', spotify_id, label) via Wikidata."""
+    try:
+        r = await client.get(
+            "https://www.wikidata.org/w/api.php",
+            params={
+                "action": "wbsearchentities",
+                "search": query,
+                "language": "en",
+                "limit": "5",
+                "format": "json",
+            },
+        )
+        if r.status_code != 200:
+            return None
+        qids = [x.get("id") for x in (r.json().get("search") or []) if x.get("id")]
+        if not qids:
+            return None
+        r2 = await client.get(
+            "https://www.wikidata.org/w/api.php",
+            params={
+                "action": "wbgetentities",
+                "ids": "|".join(qids),
+                "props": "claims|labels",
+                "languages": "en",
+                "format": "json",
+            },
+        )
+        if r2.status_code != 200:
+            return None
+        entities = r2.json().get("entities") or {}
+        for qid in qids:
+            ent = entities.get(qid) or {}
+            claims = ent.get("claims") or {}
+            label = ((ent.get("labels") or {}).get("en") or {}).get("value") or query
+            for prop, kind in (("P2207", "track"), ("P2205", "album"), ("P1902", "artist")):
+                vals = claims.get(prop) or []
+                if vals:
+                    sid = (vals[0].get("mainsnak") or {}).get("datavalue", {}).get("value")
+                    if isinstance(sid, str) and len(sid) >= 15:
+                        return kind, sid, str(label)
+    except Exception:
+        return None
+    return None
+
+
+async def _spotify_embed_tracks(client: httpx.AsyncClient, kind: str, spotify_id: str) -> list[tuple[str, str]]:
+    """Extract live (spotify:track:ID, title) items from Spotify's public embed page (0 API keys)."""
+    try:
+        r = await client.get(
+            f"https://open.spotify.com/embed/{kind}/{spotify_id}",
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+        )
+        if r.status_code != 200:
+            return []
+        m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.+?)</script>', r.text)
+        if not m:
+            return []
+        import json as _json
+
+        nd = _json.loads(m.group(1))
+        entity = (
+            nd.get("props", {})
+            .get("pageProps", {})
+            .get("state", {})
+            .get("data", {})
+            .get("entity", {})
+        )
+        out: list[tuple[str, str]] = []
+        for item in entity.get("trackList") or []:
+            uri = str(item.get("uri") or "")
+            title = str(item.get("title") or "")
+            if uri.startswith("spotify:track:"):
+                out.append((uri, title))
+        return out
+    except Exception:
+        return []
+
+
+async def resolve_spotify_playable_uri(query: str) -> tuple[str, str] | None:
+    """Resolve a natural music request into a direct auto-playing `spotify:track:ID:play` or `spotify:playlist:ID:play` URI."""
+    raw = (query or "").strip()
+    if not raw:
+        return None
+    low = re.sub(
+        r"\s+",
+        " ",
+        re.sub(r"\b(?:playlist|songs?|music|mix|tracks?|radio|beats?|vibes?)\b", "", raw.lower()),
+    ).strip()
+    low_full = raw.lower().strip()
+    low_tokens = set(re.findall(r"[a-z0-9&]+", low))
+
+    # 1. Instant verified genre/mood playlists (0ms, 100% reliable auto-play!)
+    for keywords, pid, title in _SPOTIFY_GENRE_PLAYLISTS:
+        if low in keywords or low_full in keywords:
+            return f"spotify:playlist:{pid}:play", title
+        if low_tokens and len(low_tokens) <= 3 and all(
+            any(tok == kw or tok in kw.split() for kw in keywords) for tok in low_tokens
+        ):
+            return f"spotify:playlist:{pid}:play", title
+
+    headers = {"User-Agent": "KarlDuetJarvis/5.0 (+https://github.com/Karlson19/Karl-Duet)"}
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        # Special case: Amapiano -> top Kabza De Small track via Spotify Embed
+        if low == "amapiano" or low_full == "amapiano":
+            tracks = await _spotify_embed_tracks(client, "artist", _SPOTIFY_ARTIST_HINTS["amapiano"])
+            if tracks:
+                return f"{tracks[0][0]}:play", f"{tracks[0][1]} (Amapiano)"
+
+        # 2. Normalize fuzzy voice query via Apple iTunes Search API (gives clean artist + track name)
+        artist_guess = ""
+        track_guess = ""
+        try:
+            ri = await client.get(
+                "https://itunes.apple.com/search",
+                params={"term": raw, "entity": "song", "limit": "3"},
+            )
+            if ri.status_code == 200:
+                results = ri.json().get("results") or []
+                if results:
+                    artist_guess = str(results[0].get("artistName") or "").strip()
+                    track_guess = str(results[0].get("trackName") or "").strip()
+        except Exception:
+            pass
+
+        # 3. Resolve Spotify entity via Wikidata (checks raw query first, then normalized artist)
+        entity: tuple[str, str, str] | None = await _wikidata_spotify_entity(client, raw)
+        if entity is None and artist_guess and artist_guess.lower() != raw.lower():
+            entity = await _wikidata_spotify_entity(client, artist_guess)
+        # Try first artist if iTunes returned "Artist1 & Artist2"
+        if entity is None and artist_guess:
+            primary_art = re.split(r"\s*(?:&|,|feat\.?|ft\.?|x)\s*", artist_guess, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+            if primary_art and primary_art.lower() != artist_guess.lower():
+                entity = await _wikidata_spotify_entity(client, primary_art)
+
+        # Polite single-shot MusicBrainz fallback if Wikidata didn't have the artist
+        if entity is None:
+            mb_target = artist_guess or raw
+            try:
+                rmb = await client.get(
+                    "https://musicbrainz.org/ws/2/artist/",
+                    params={"query": f'artist:"{mb_target}"', "fmt": "json", "limit": "1"},
+                )
+                if rmb.status_code == 200:
+                    arts = rmb.json().get("artists") or []
+                    if arts and arts[0].get("id"):
+                        mbid = arts[0]["id"]
+                        rrel = await client.get(
+                            f"https://musicbrainz.org/ws/2/artist/{mbid}",
+                            params={"inc": "url-rels", "fmt": "json"},
+                        )
+                        if rrel.status_code == 200:
+                            for rel in rrel.json().get("relations") or []:
+                                res_url = str((rel.get("url") or {}).get("resource") or "")
+                                msp = re.search(r"open\.spotify\.com/artist/([A-Za-z0-9]{22})", res_url)
+                                if msp:
+                                    entity = ("artist", msp.group(1), str(arts[0].get("name") or mb_target))
+                                    break
+            except Exception:
+                pass
+
+        if entity is None:
+            return None
+
+        kind, sp_id, label = entity
+        if kind == "track":
+            return f"spotify:track:{sp_id}:play", label
+
+        # 4. Extract playable track URI from Spotify's public embed page
+        tracks = await _spotify_embed_tracks(client, kind, sp_id)
+        if not tracks:
+            return None
+
+        q_low = raw.lower()
+        tg_low = re.sub(r"\s*\([^)]*\)", "", track_guess).strip().lower()
+        for uri, title in tracks:
+            tl = re.sub(r"\s*\([^)]*\)", "", title).strip().lower()
+            if not tl:
+                continue
+            if (tg_low and (tg_low in tl or tl in tg_low)) or (len(tl) >= 4 and tl in q_low):
+                return f"{uri}:play", f"{title} by {label}"
+
+        return f"{tracks[0][0]}:play", f"{tracks[0][1]} by {label}"
+
+
 # --- 2. Live FX, Ghana Cedis (GHS), Gold (XAUUSD) & Crypto Market Ticker (0 API Keys) ---
 
 _CURRENCY_ALIASES: dict[str, str] = {

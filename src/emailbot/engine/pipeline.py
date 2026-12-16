@@ -47,6 +47,7 @@ from emailbot.engine.jarvis_actions import (
     is_market_query,
     is_web_search_query,
     lookup_memory_phone,
+    resolve_spotify_playable_uri,
 )
 from emailbot.engine.jarvis_tools import (
     answer_ghana_news,
@@ -1339,6 +1340,20 @@ class EmailPipeline:
         dev_res = detect_device_action(clean_msg, food_app_hint=food_hint)
         if dev_res is not None:
             action = dev_res.get("device_action")
+            if isinstance(action, dict) and action.get("type") == "spotify_play":
+                q = str(action.get("query") or "").strip()
+                if q and not action.get("spotify_uri"):
+                    try:
+                        resolved = await resolve_spotify_playable_uri(q)
+                        if resolved:
+                            sp_uri, sp_label = resolved
+                            action["spotify_uri"] = sp_uri
+                            action["resolved_title"] = sp_label
+                            dev_res["answer"] = f"Playing {sp_label} on Spotify."
+                            dev_res["suggested_action_label"] = f"Play: {sp_label[:34]}"
+                            dev_res["highlights"] = [f"Spotify: {sp_label}"]
+                    except Exception:
+                        pass
             if isinstance(action, dict) and action.get("type") in {"call_dial", "whatsapp_draft"}:
                 contact = str(action.get("contact") or "").strip()
                 has_num = bool(str(action.get("number") or action.get("phone") or "").strip())

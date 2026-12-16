@@ -18,6 +18,7 @@ from emailbot.engine.jarvis_actions import (
     detect_device_action,
     is_market_query,
     is_web_search_query,
+    resolve_spotify_playable_uri,
 )
 from emailbot.engine.pipeline import EmailPipeline
 from emailbot.llm.router import FreeLLMRouter
@@ -319,6 +320,61 @@ class TestLiveMarketAndWebSearch:
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_spotify_playable_uri_resolver_genres_and_songs() -> None:
+    # 1. Instant genre playlist resolution (0 network calls!)
+    res_afro = await resolve_spotify_playable_uri("Afrobeats")
+    assert res_afro == ("spotify:playlist:37i9dQZF1DWYkaDif7Ztbp:play", "African Heat")
+
+    res_lofi = await resolve_spotify_playable_uri("lofi study mix")
+    assert res_lofi is not None
+    assert res_lofi[0].startswith("spotify:playlist:") and res_lofi[0].endswith(":play")
+
+    # 2. Specific song resolution via iTunes -> Wikidata -> Spotify Embed
+    respx.get("https://itunes.apple.com/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={"results": [{"artistName": "Burna Boy", "trackName": "Last Last"}]},
+        )
+    )
+    respx.get("https://www.wikidata.org/w/api.php").mock(
+        side_effect=[
+            httpx.Response(200, json={"search": []}),
+            httpx.Response(200, json={"search": [{"id": "Q16201944"}]}),
+            httpx.Response(
+                200,
+                json={
+                    "entities": {
+                        "Q16201944": {
+                            "labels": {"en": {"value": "Burna Boy"}},
+                            "claims": {
+                                "P1902": [
+                                    {"mainsnak": {"datavalue": {"value": "3wcj11K77LjEY1PkEazffa"}}}
+                                ]
+                            },
+                        }
+                    }
+                },
+            ),
+        ]
+    )
+    embed_html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"state":{"data":{"entity":{"trackList":['
+        '{"uri":"spotify:track:0kosUz0jePvjiz4ctmR6wL","title":"City Boys"},'
+        '{"uri":"spotify:track:5YbPxJwPfrj7uswNwoF1pJ","title":"Last Last"}'
+        ']}}}}}}'
+        '</script>'
+    )
+    respx.get("https://open.spotify.com/embed/artist/3wcj11K77LjEY1PkEazffa").mock(
+        return_value=httpx.Response(200, text=embed_html)
+    )
+
+    res_song = await resolve_spotify_playable_uri("Last Last")
+    assert res_song == ("spotify:track:5YbPxJwPfrj7uswNwoF1pJ:play", "Last Last by Burna Boy")
+
+
+@pytest.mark.asyncio
 async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_llm() -> None:
     db = Database(":memory:")
     await db.connect()
@@ -348,9 +404,11 @@ async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_
             "app": "glovo",
         }
 
-        # Spotify command works with ZERO LLM calls
-        spot_resp = await pipeline.chat_with_agent("Play Sarkodie on Spotify")
-        assert spot_resp["device_action"] == {"type": "spotify_play", "query": "Sarkodie"}
+        # Spotify command works with ZERO LLM calls and resolves instant Afrobeats playlist URI
+        spot_resp = await pipeline.chat_with_agent("Play Afrobeats on Spotify")
+        assert spot_resp["device_action"]["type"] == "spotify_play"
+        assert spot_resp["device_action"]["query"] == "Afrobeats"
+        assert spot_resp["device_action"]["spotify_uri"] == "spotify:playlist:37i9dQZF1DWYkaDif7Ztbp:play"
 
         # Memory Vault phone fallback for calling a contact by name
         await pipeline.chat_with_agent("Remember that Mom's number is 0551234567")
