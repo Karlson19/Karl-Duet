@@ -1,0 +1,226 @@
+# =============================================================================
+# EmailBot Rules Configuration (copy to config/rules.yaml and customize)
+#
+# Evaluation order per incoming message (NEVER mutes whole threads):
+#   1. Stage 0a: Metric-aware local NOC parser (0 LLM tokens, 100% local)
+#                Dynamically promotes/demotes API Latency, Blast Attempt/Update,
+#                USSD Threshold, LOW/HIGH SUBMIT, Stale SMS Jobs, Spam, ServiceMonitor.
+#   2. Stage 0b: Static noc_rules fallback (0 LLM tokens)
+#   3. Human messages (including human replies inside automated report threads!)
+#      -> VIP sender / @mention check -> VIP Auto-Ack or Escalation
+#      -> Non-VIP human rules -> Draft + Telegram approval (never auto-sends)
+# =============================================================================
+
+persona:
+  display_name: "Your Name"
+  role: "Application Support / NOC Engineer"
+  tone: "concise, respectful, natural, direct"
+  sign_off: ""
+  forbidden_phrases:
+    - "Certainly!"
+    - "I hope this finds you well"
+    - "I hope this email finds you well"
+    - "Thank you for reaching out"
+    - "I would be happy to"
+    - "I will dive right in"
+    - "Rest assured"
+    - "As an AI"
+
+automated_senders:
+  - "nalo noc"
+  - "nalo solutions"
+  - "nalo-noc@nalovas.com"
+  - "servicemonitor"
+  - "noc alert"
+  - "nalopay"
+  - "smartcast"
+  - "noreply@"
+  - "no-reply@"
+  - "mailer-daemon@"
+  - "notifications@"
+  - "donotreply@"
+
+noc_rules:
+  # --- 1 NOC Act now ---
+  - name: "servicemonitor_critical"
+    tier: "act_now"
+    sender_patterns: ["servicemonitor"]
+    subject_patterns: ["[critical]", "critical", "down", "missing"]
+    notify_telegram: true
+    dedup_minutes: 5
+
+  - name: "spam_detection_urgent"
+    tier: "act_now"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["spam detection", "sms spam alert"]
+    notify_telegram: true
+    dedup_minutes: 15
+
+  - name: "load_balancer_down"
+    tier: "act_now"
+    sender_patterns: ["noc alert"]
+    subject_patterns: ["load balancer alert"]
+    body_patterns: ["removed", "down", "failed", "unhealthy", "critical"]
+    notify_telegram: true
+    dedup_minutes: 5
+
+  # --- 2 NOC Watch (Smart parser promotes high-severity metrics to act_now automatically) ---
+  - name: "blast_attempt"
+    tier: "watch"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["blast attempt"]
+    notify_telegram: true
+    dedup_minutes: 30
+
+  - name: "blast_update"
+    tier: "watch"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["blast update"]
+    dedup_key_regex: "blast\\s+update\\s+for\\s+([A-Za-z0-9_.-]+)"
+    notify_telegram: true
+    dedup_minutes: 45
+
+  - name: "stale_scheduled_sms_jobs"
+    tier: "watch"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["stale scheduled sms jobs"]
+    notify_telegram: true
+    dedup_minutes: 60
+
+  - name: "ussd_threshold_limit"
+    tier: "watch"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["ussd threshold limit"]
+    notify_telegram: true
+    dedup_minutes: 360
+
+  - name: "ussd_session_bundle_expiry"
+    tier: "watch"
+    sender_patterns: ["nalo solutions", "nalo noc"]
+    subject_patterns: ["ussd session bundle expiry"]
+    notify_telegram: true
+    dedup_minutes: 360
+
+  - name: "load_balancer_recovered"
+    tier: "watch"
+    sender_patterns: ["noc alert"]
+    subject_patterns: ["load balancer alert"]
+    notify_telegram: true
+    dedup_minutes: 15
+
+  - name: "sms_delivery_anomaly"
+    tier: "watch"
+    sender_patterns: ["nalo noc"]
+    subject_patterns: ["low submit", "high submit"]
+    dedup_key_regex: "(?:LOW|HIGH)\\s+SUBMIT.*-\\s*([A-Za-z0-9 _]+)$"
+    notify_telegram: true
+    dedup_minutes: 30
+
+  - name: "nalopay_review_case"
+    tier: "watch"
+    sender_patterns: ["nalopay"]
+    subject_patterns: ["case opened: review", "case opened"]
+    dedup_key_regex: "Review\\s*[—–-]\\s*([A-Za-z0-9 ._-]+)$"
+    notify_telegram: true
+    dedup_minutes: 45
+
+  # --- 3 NOC FYI (0 tokens, no phone spam; smart parser escalates API latency spikes >= 1s) ---
+  - name: "api_latency_routine"
+    tier: "fyi"
+    sender_patterns: ["nalo noc", "nalo solutions"]
+    subject_patterns: ["api latency"]
+    notify_telegram: false
+    dedup_minutes: 0
+
+  - name: "nalopay_settlements_fyi"
+    tier: "fyi"
+    sender_patterns: ["nalopay"]
+    subject_patterns:
+      - "final settlement approval"
+      - "manual settlement processed"
+      - "manual settlement request"
+      - "daily nalopay merchants reports"
+    notify_telegram: false
+    dedup_minutes: 0
+
+  - name: "routine_noc_reports"
+    tier: "fyi"
+    sender_patterns: ["nalo noc", "nalo solutions", "smartcast"]
+    subject_patterns:
+      - "route performance report"
+      - "hourly longcode sms report"
+      - "major client report from access logs"
+      - "hourly email bounced report"
+      - "hourly email usage report"
+      - "daily smsc report"
+      - "new_user"
+      - "credit purchase"
+      - "withdrawal request processed"
+    notify_telegram: false
+    dedup_minutes: 0
+
+  - name: "other_automated_fyi"
+    tier: "fyi"
+    sender_patterns: ["noreply@", "no-reply@", "mailer-daemon@", "notifications@", "donotreply@"]
+    subject_patterns: []
+    notify_telegram: false
+    dedup_minutes: 0
+
+vip_senders:
+  - name: "Boss / Team Lead"
+    emails:
+      - "boss@company.com" # Replace with your boss's actual email address
+    mode: "auto_ack"
+    reply_all: false
+    require_direct_or_mention: true
+    max_acks_per_thread: 1
+    active_days: ["mon", "tue", "wed", "thu", "fri"]
+    active_hours: "06:00-22:00"
+    instructions: >
+      Acknowledge task assignments or investigation requests promptly in 1-2 short
+      plain-text sentences matching my natural respectful style ("Well noted Sir...").
+      Briefly reference the concrete topic so it sounds genuinely read. NEVER invent
+      an ETA, NEVER claim work is already finished, and NEVER auto-ack factual yes/no
+      status questions or immediate call requests (mark those needs_human).
+    style_examples:
+      - "Well noted Sir, checking this now and will update you shortly."
+      - "Well noted Sir — looking into the report counts now and will get back to you."
+      - "Noted Sir, on it. Will check and share an update soon."
+      - "Well noted Sir."
+
+human_rules:
+  - name: "client_sms_escalation"
+    description: >
+      A colleague, client, or bank asking for an update on pending/failed SMS
+      delivery, OTP delays, USSD downtime, or production incidents.
+    label: "1 NOC Act now"
+    action: "ask"
+    tone: "concise, polite, professional"
+    instructions: >
+      Draft a brief acknowledgment stating we are checking the delivery logs for
+      the reported issue and will share an update shortly. Do not fabricate root
+      causes, delivery statuses, or ticket numbers.
+
+  - name: "telco_carrier_whitelisting"
+    description: >
+      A carrier partner (e.g., MTN Ghana, Telecel, AirtelTigo) or teammate emailing
+      about sender ID whitelisting, shortcode provisioning, SMPP/Kannel binds, or
+      telco routing approvals.
+    label: "1 NOC Act now"
+    action: "ask"
+    tone: "concise, polite, professional"
+    instructions: >
+      Draft a brief professional response acknowledging receipt of the carrier/whitelisting
+      update or confirming we are reviewing the requested details. Do not invent confirmation
+      IDs or claim activation is complete unless explicitly stated.
+
+  - name: "direct_teammate_mention"
+    description: >
+      A colleague directly addressing or @mentioning me with a question, task,
+      or shift handover request.
+    label: "1 NOC Act now"
+    action: "ask"
+    tone: "concise, helpful, natural"
+    instructions: >
+      Draft a brief natural reply acknowledging the message or proposing a clear
+      next step without inventing unverified facts.

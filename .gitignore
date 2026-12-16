@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets, credentials & local state (NEVER commit!)
+.env
+.env.*
+!.env.example
+config/rules.yaml
+data/*
+!data/.gitkeep
+secrets/
+credentials.json
+client_secret*.json
+token.json
+calendar_token.json
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Flutter / Android / Desktop local builds & IDE caches
+flutter_app/build/
+flutter_app/.dart_tool/
+flutter_app/.idea/
+flutter_app/.flutter-plugins-dependencies
+flutter_app/*.iml
+flutter_app/android/local.properties
+flutter_app/android/.gradle/
+flutter_app/android/.kotlin/
+flutter_app/android/*.iml
+flutter_app/linux/flutter/ephemeral/
+*.apk
+*.aab

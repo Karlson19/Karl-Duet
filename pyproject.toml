@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "emailbot"
+version = "0.1.0"
+description = "Lightweight, self-hosted 24/7 NOC triage and VIP auto-ack AI email assistant running on free LLM tiers."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.20.0",
+    "beautifulsoup4>=4.12.3",
+    "fastapi>=0.115.0",
+    "faster-whisper>=1.1.0",
+    "google-api-python-client>=2.150.0",
+    "google-auth>=2.35.0",
+    "google-auth-oauthlib>=1.2.1",
+    "httpx>=0.27.2",
+    "openai>=1.55.0",
+    "pydantic>=2.9.2",
+    "pydantic-settings>=2.6.1",
+    "python-telegram-bot>=21.7",
+    "pyyaml>=6.0.2",
+    "structlog>=24.4.0",
+    "uvicorn>=0.32.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.3",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.21.1",
+]
+
+[project.scripts]
+emailbot = "emailbot.main:cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/emailbot"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]

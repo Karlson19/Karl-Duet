@@ -1,0 +1,41 @@
+services:
+  emailbot:
+    build: .
+    container_name: emailbot
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+    ports:
+      # Localhost-only by default for Flutter REST/WS API (enable via API_ENABLED=true + API_AUTH_TOKEN)
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    extra_hosts:
+      # Allows reaching Ollama running directly on a Linux Docker host
+      - "host.docker.internal:host-gateway"
+    cpus: "1.00"
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional local LLM fallback — start with:
+  #   docker compose --profile local-llm up -d
+  # Then pull a compact model once:
+  #   docker compose exec ollama ollama pull qwen2.5:7b
+  ollama:
+    image: ollama/ollama:latest
+    container_name: emailbot-ollama
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+
+volumes:
+  ollama_models:

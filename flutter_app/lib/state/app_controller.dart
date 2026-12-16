@@ -1,0 +1,1167 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import '../models/models.dart';
+import '../services/emailbot_api.dart';
+import '../services/native_bridge.dart';
+import '../services/notification_service.dart';
+
+const String _kPrefUrl = 'emailbot_base_url';
+const String _kPrefToken = 'emailbot_auth_token';
+const String _kPrefDark = 'emailbot_dark_mode';
+const String _kPrefWatchdog = 'karl_duet_watchdog_enabled';
+const String _kPrefAutoSpeak = 'karl_duet_tts_auto_speak';
+
+const String _kCompileUrl = String.fromEnvironment(
+  'EMAILBOT_URL',
+  defaultValue: 'http://127.0.0.1:8080',
+);
+const String _kCompileToken = String.fromEnvironment(
+  'EMAILBOT_TOKEN',
+  defaultValue: '',
+);
+
+class AppController extends ChangeNotifier {
+  late final EmailBotApi api;
+  final NotificationService notifications = NotificationService();
+
+  bool initialized = false;
+  bool isDarkMode = true;
+  bool isLoading = false;
+  bool isPolling = false;
+  bool isMarkingRead = false;
+  bool isChatThinking = false;
+  bool isRecordingVoice = false;
+  bool isTranscribingVoice = false;
+  bool jarvisActive = false;
+  String jarvisPhase = 'idle'; // idle | speaking | listening | thinking
+  String jarvisSubtitle = '';
+  bool wakeWordEnabled = false;
+  String wakeWordStatus = 'Off';
+  bool _awaitingWakeFollowup = false;
+  bool _wakeProcessing = false;
+  bool pushNotificationsEnabled = true;
+  bool watchdogEnabled = false;
+  bool ttsAutoSpeak = false;
+  bool wsConnected = false;
+  String? errorMessage;
+  String? liveEventBanner;
+
+  BotStatus? status;
+  List<InboxItem> inbox = const [];
+  List<PendingActionItem> pending = const [];
+  List<FollowUpEntry> followups = const [];
+  MorningBrief? brief;
+  LlmHealth? llmHealth;
+  List<AuditEntry> audit = const [];
+  Map<String, dynamic>? rulesJson;
+  List<IncidentItem> incidents = const [];
+  AnalyticsData? analytics;
+  List<RunbookNote> runbooks = const [];
+  List<BlastCampaignItem> blasts = const [];
+  WeeklyDigestData? weeklyDigest;
+  List<EscalationRoute> escalations = const [];
+  List<PredictiveWarning> predictions = const [];
+  List<CommitmentItem> commitments = const [];
+  List<MonitoredEndpoint> monitors = const [];
+  List<WatchMission> missions = const [];
+  List<CorrelatedCluster> correlations = const [];
+  WritingDnaProfile? writingDna;
+  List<OpsEventItem> opsEvents = const [];
+  PreShiftBrief? preShiftBrief;
+  List<JarvisMemoryItem> memories = const [];
+  List<TribalOwnerItem> tribalOwners = const [];
+  SlaRadarData? slaRadar;
+  List<PersonalTaskItem> personalTasks = const [];
+  bool isLearningDna = false;
+  final List<ChatTurn> chatTurns = [];
+
+  WebSocketChannel? _wsChannel;
+  StreamSubscription<dynamic>? _wsSub;
+  Timer? _reconnectTimer;
+  Timer? _countdownTimer;
+  Timer? _periodicRefreshTimer;
+  int _reconnectSeconds = 2;
+  bool _disposed = false;
+
+  AppController() {
+    api = EmailBotApi(baseUrl: _kCompileUrl, authToken: _kCompileToken);
+  }
+
+  bool get isConfigured => api.normalizedBaseUrl.isNotEmpty && api.authToken.trim().isNotEmpty;
+
+  int get urgentBadgeCount => pending.length + followups.length + commitments.length;
+
+  Future<void> init() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUrl = prefs.getString(_kPrefUrl);
+    final savedToken = prefs.getString(_kPrefToken);
+    isDarkMode = prefs.getBool(_kPrefDark) ?? true;
+    watchdogEnabled = prefs.getBool(_kPrefWatchdog) ?? false;
+    ttsAutoSpeak = prefs.getBool(_kPrefAutoSpeak) ?? false;
+
+    if (savedUrl != null && savedUrl.isNotEmpty) {
+      api.baseUrl = savedUrl;
+    }
+    if (savedToken != null && savedToken.isNotEmpty) {
+      api.authToken = savedToken;
+    } else if (_kCompileToken.isNotEmpty) {
+      api.authToken = _kCompileToken;
+    }
+
+    initialized = true;
+    notifyListeners();
+
+    await notifications.init(onAction: _handleNotificationAction);
+    if (watchdogEnabled) {
+      await NativeBridge.setWatchdogEnabled(true);
+    }
+
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (pending.any((p) => p.isDelayedAck)) {
+        notifyListeners();
+      }
+    });
+
+    _periodicRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (isConfigured && !isLoading) {
+        refreshAll(silent: true);
+      }
+    });
+
+    if (isConfigured) {
+      await refreshAll();
+      _connectWebSocket();
+    }
+  }
+
+  Future<void> toggleTheme() async {
+    isDarkMode = !isDarkMode;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kPrefDark, isDarkMode);
+  }
+
+  Future<bool> saveConnection(String url, String token) async {
+    api.baseUrl = url.trim();
+    api.authToken = token.trim();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kPrefUrl, api.baseUrl);
+    await prefs.setString(_kPrefToken, api.authToken);
+
+    _disconnectWebSocket();
+    final ok = await refreshAll();
+    if (ok) {
+      _connectWebSocket();
+    }
+    return ok;
+  }
+
+  Future<bool> refreshAll({bool silent = false}) async {
+    if (!isConfigured) return false;
+    if (!silent) {
+      isLoading = true;
+      errorMessage = null;
+      notifyListeners();
+    }
+    try {
+      final results = await Future.wait<dynamic>([
+        api.getStatus(),
+        api.getInbox(limit: 100),
+        api.getPending(),
+        api.getFollowups(),
+        api.getBrief(),
+        api.getLlmHealth(),
+        api.getAudit(limit: 50),
+        api.getRules(),
+        api.getIncidents(hours: 24).catchError((_) => <IncidentItem>[]),
+        api.getAnalytics(days: 7).catchError((_) => AnalyticsData.fromJson(const {})),
+        api.getRunbook().catchError((_) => <RunbookNote>[]),
+        api.getBlasts(hours: 24).catchError((_) => <BlastCampaignItem>[]),
+        api.getWeeklyDigest(days: 7).catchError((_) => WeeklyDigestData.fromJson(const {})),
+        api.getEscalations().catchError((_) => <EscalationRoute>[]),
+        api.getPredictions(days: 7).catchError((_) => <PredictiveWarning>[]),
+        api.getCommitments().catchError((_) => <CommitmentItem>[]),
+        api.getMonitors().catchError((_) => <MonitoredEndpoint>[]),
+        api.getMissions().catchError((_) => <WatchMission>[]),
+        api.getCorrelations(hours: 24).catchError((_) => <CorrelatedCluster>[]),
+        api.getWritingDna().catchError((_) => WritingDnaProfile.fromJson(const {})),
+        api.getOpsEvents().catchError((_) => <OpsEventItem>[]),
+        api.getPreShiftBrief().catchError((_) => PreShiftBrief.fromJson(const {})),
+        api.getMemories().catchError((_) => <JarvisMemoryItem>[]),
+        api.getTribalOwners().catchError((_) => <TribalOwnerItem>[]),
+        api.getSlaRadar().catchError((_) => SlaRadarData.fromJson(const {})),
+        api.getPersonalTasks(status: 'open').catchError((_) => <PersonalTaskItem>[]),
+      ]);
+      status = results[0] as BotStatus;
+      inbox = results[1] as List<InboxItem>;
+      pending = results[2] as List<PendingActionItem>;
+      followups = results[3] as List<FollowUpEntry>;
+      brief = results[4] as MorningBrief;
+      llmHealth = results[5] as LlmHealth;
+      audit = results[6] as List<AuditEntry>;
+      rulesJson = results[7] as Map<String, dynamic>;
+      incidents = results[8] as List<IncidentItem>;
+      analytics = results[9] as AnalyticsData;
+      runbooks = results[10] as List<RunbookNote>;
+      blasts = results[11] as List<BlastCampaignItem>;
+      weeklyDigest = results[12] as WeeklyDigestData;
+      escalations = results[13] as List<EscalationRoute>;
+      predictions = results[14] as List<PredictiveWarning>;
+      commitments = results[15] as List<CommitmentItem>;
+      monitors = results[16] as List<MonitoredEndpoint>;
+      missions = results[17] as List<WatchMission>;
+      correlations = results[18] as List<CorrelatedCluster>;
+      writingDna = results[19] as WritingDnaProfile;
+      opsEvents = results[20] as List<OpsEventItem>;
+      preShiftBrief = results[21] as PreShiftBrief;
+      memories = results[22] as List<JarvisMemoryItem>;
+      tribalOwners = results[23] as List<TribalOwnerItem>;
+      slaRadar = results[24] as SlaRadarData;
+      personalTasks = results[25] as List<PersonalTaskItem>;
+      errorMessage = null;
+      _syncHomeWidget();
+      return true;
+    } catch (e) {
+      errorMessage = e.toString();
+      return false;
+    } finally {
+      isLoading = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  void _connectWebSocket() {
+    if (!isConfigured || _disposed) return;
+    _disconnectWebSocket();
+    try {
+      _wsChannel = api.connectWebSocket();
+      _wsChannel!.ready.catchError((_) {});
+      _wsSub = _wsChannel!.stream.listen(
+        (raw) {
+          if (_disposed) return;
+          try {
+            final msg = jsonDecode(raw.toString()) as Map<String, dynamic>;
+            final type = (msg['type'] ?? '').toString();
+            if (type == 'connected') {
+              wsConnected = true;
+              _reconnectSeconds = 2;
+              notifyListeners();
+              return;
+            }
+            if (type == 'ping') return;
+
+            final data = (msg['data'] as Map?) ?? const {};
+            if (type == 'vip_ack_queued') {
+              final subj = (data['subject'] ?? '').toString();
+              final rec = (data['recipient'] ?? 'VIP').toString();
+              final aid = (data['action_id'] ?? '').toString();
+              liveEventBanner = 'VIP Auto-Ack queued for $rec';
+              if (pushNotificationsEnabled) {
+                notifications.showVipAlarm(
+                  actionId: aid,
+                  title: '🚨 VIP Boss Auto-Ack ($rec)',
+                  body: '$subj — "${data['draft_body'] ?? ''}"',
+                );
+              }
+            } else if (type == 'email_processed') {
+              final cat = (data['category'] ?? 'mail').toString();
+              final subj = (data['subject'] ?? '').toString();
+              final sender = (data['sender'] ?? '').toString();
+              final mid = (data['message_id'] ?? '').toString();
+              final sig = (data['signal_class'] ?? (cat == 'noc_watch' ? 'noc_watch' : 'noc_act_now')).toString();
+              final notified = data['notified'] == true;
+              if (cat == 'noc_act_now' || cat == 'vip') {
+                liveEventBanner = subj;
+                if (pushNotificationsEnabled) {
+                  notifications.showSignalAlert(
+                    signalClass: cat == 'vip' ? 'vip_boss' : sig,
+                    title: sig == 'outage_storm'
+                        ? 'OUTAGE STORM · $subj'
+                        : sig == 'blast_stalled'
+                            ? 'BLAST STALLED · $subj'
+                            : '[ACT NOW] $subj',
+                    body: (data['summary'] ?? 'From: $sender').toString(),
+                    messageId: mid,
+                  );
+                }
+              } else if (cat == 'noc_watch' && notified) {
+                liveEventBanner = 'Watch: $subj';
+                if (pushNotificationsEnabled) {
+                  notifications.showSignalAlert(
+                    signalClass: 'noc_watch',
+                    title: '[WATCH] $subj',
+                    body: 'From: $sender',
+                  );
+                }
+              }
+            } else if (type == 'followup_nudged') {
+              final subj = (data['subject'] ?? '').toString();
+              final rec = (data['recipient'] ?? 'VIP').toString();
+              liveEventBanner = '⏰ Follow-up due: $subj';
+              if (pushNotificationsEnabled) {
+                notifications.showUrgentAlert(
+                  title: '⏰ Follow-Up Reminder ($rec)',
+                  body: 'You acked "$subj" earlier — send your real update!',
+                );
+              }
+            }
+            refreshAll(silent: true);
+          } catch (_) {}
+        },
+        onDone: _scheduleReconnect,
+        onError: (_) => _scheduleReconnect(),
+      );
+    } catch (_) {
+      _scheduleReconnect();
+    }
+  }
+
+  void _disconnectWebSocket() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _wsSub?.cancel();
+    _wsSub = null;
+    try {
+      _wsChannel?.sink.close();
+    } catch (_) {}
+    _wsChannel = null;
+    wsConnected = false;
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed || !isConfigured) return;
+    wsConnected = false;
+    notifyListeners();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: _reconnectSeconds), () {
+      _reconnectSeconds = (_reconnectSeconds * 2).clamp(2, 20);
+      _connectWebSocket();
+    });
+  }
+
+  void clearBanner() {
+    liveEventBanner = null;
+    notifyListeners();
+  }
+
+  // --- User actions ---
+
+  Future<String> triggerManualPoll() async {
+    isPolling = true;
+    notifyListeners();
+    try {
+      final count = await api.triggerPoll();
+      await refreshAll(silent: true);
+      return count == 0 ? 'Inbox synced — no new emails.' : 'Synced $count new email(s)!';
+    } finally {
+      isPolling = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> togglePaused(bool pause, {double? hours}) async {
+    await api.setPaused(pause: pause, hours: hours);
+    await refreshAll(silent: true);
+    return pause ? 'VIP Auto-Ack paused.' : 'VIP Auto-Ack resumed.';
+  }
+
+  Future<String> toggleWatchQuiet(bool quiet, {double? hours}) async {
+    await api.setWatchQuiet(quiet: quiet, hours: hours);
+    await refreshAll(silent: true);
+    return quiet ? '2 NOC Watch pings muted.' : '2 NOC Watch pings restored.';
+  }
+
+  Future<String> updateToggles({
+    bool? vipAutoAckEnabled,
+    bool? autoArchiveFyi,
+    bool? autoMarkFyiRead,
+  }) async {
+    await api.updateRuntimeToggles(
+      vipAutoAckEnabled: vipAutoAckEnabled,
+      autoArchiveFyi: autoArchiveFyi,
+      autoMarkFyiRead: autoMarkFyiRead,
+    );
+    await refreshAll(silent: true);
+    return 'Settings updated live.';
+  }
+
+  Future<String> markInboxRead({String scope = 'all_inbox'}) async {
+    isMarkingRead = true;
+    notifyListeners();
+    try {
+      final count = await api.markInboxRead(scope: scope);
+      await refreshAll(silent: true);
+      return count == 0
+          ? 'No unread messages matched that scope.'
+          : 'Marked $count email(s) as read in Gmail!';
+    } finally {
+      isMarkingRead = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> sendAction(String id) async {
+    final msg = await api.sendPending(id);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> cancelAction(String id) async {
+    final msg = await api.cancelPending(id);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> discardAction(String id) async {
+    final msg = await api.discardPending(id);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> reviseAction(String id, String instruction) async {
+    await api.revisePending(id, instruction);
+    await refreshAll(silent: true);
+    return 'Draft revised and updated in Gmail.';
+  }
+
+  Future<String> markFollowupDone(String id) async {
+    final msg = await api.markFollowupDone(id);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> snoozeFollowup(String id, {int minutes = 60}) async {
+    final msg = await api.snoozeFollowup(id, minutes: minutes);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> saveRules(Map<String, dynamic> updated) async {
+    rulesJson = await api.saveRules(updated);
+    await refreshAll(silent: true);
+    return 'Rules saved & hot-reloaded on backend!';
+  }
+
+  Future<String> createDemoVipCard({bool delayed = true}) async {
+    final created = await api.simulateVip(delayed: delayed);
+    await refreshAll(silent: true);
+    if (pushNotificationsEnabled) {
+      await notifications.showUrgentAlert(
+        title: '🚨 Simulated VIP Boss Card',
+        body: '${created.subject} — Tap Cancel or Send Now in Queue.',
+      );
+    }
+    return delayed
+        ? 'Simulated VIP countdown card added to Queue (no real email).'
+        : 'Simulated VIP approval draft added to Queue (no real email).';
+  }
+
+  // --- Claude Duet Agent Chat ---
+
+  Future<void> sendChatMessage(String text) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || isChatThinking) return;
+
+    final historyPayload = chatTurns.map((t) => t.toHistoryJson()).toList();
+    chatTurns.add(ChatTurn(role: 'user', text: trimmed));
+    isChatThinking = true;
+    notifyListeners();
+
+    try {
+      final resp = await api.chatWithAgent(trimmed, history: historyPayload);
+      final highlights =
+          ((resp['highlights'] as List?) ?? const []).map((e) => e.toString()).toList();
+      final prov = (resp['provider'] ?? '').toString();
+      final ms = (resp['latency_ms'] as num?)?.toInt();
+      final answerText = (resp['answer'] ?? '').toString();
+      chatTurns.add(
+        ChatTurn(
+          role: 'assistant',
+          text: answerText,
+          highlights: highlights,
+          suggestedAction: (resp['suggested_action'] ?? 'none').toString(),
+          suggestedActionLabel: (resp['suggested_action_label'] ?? '').toString(),
+          providerTag: prov.isNotEmpty ? '$prov${ms != null ? ' · ${ms}ms' : ''}' : '',
+        ),
+      );
+      if (ttsAutoSpeak && answerText.isNotEmpty) {
+        NativeBridge.speak(answerText);
+      }
+    } catch (e) {
+      chatTurns.add(
+        ChatTurn(
+          role: 'assistant',
+          text: 'Could not reach the agent right now: $e',
+        ),
+      );
+    } finally {
+      isChatThinking = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> executeChatAction(ChatTurn turn) async {
+    String result;
+    switch (turn.suggestedAction) {
+      case 'sync_now':
+        result = await triggerManualPoll();
+        break;
+      case 'mark_inbox_read':
+        result = await markInboxRead(scope: 'all_inbox');
+        break;
+      case 'mark_fyi_watch_read':
+        result = await markInboxRead(scope: 'fyi_and_watch');
+        break;
+      case 'pause_vip':
+        result = await togglePaused(true);
+        break;
+      case 'resume_vip':
+        result = await togglePaused(false);
+        break;
+      case 'quiet_watch':
+        result = await toggleWatchQuiet(true);
+        break;
+      case 'unquiet_watch':
+        result = await toggleWatchQuiet(false);
+        break;
+      default:
+        return 'No action to execute.';
+    }
+    turn.actionExecuted = true;
+    notifyListeners();
+    return result;
+  }
+
+  void clearChat() {
+    chatTurns.clear();
+    notifyListeners();
+  }
+
+  // --- Karl Duet v2.0 Power-Up Controllers ---
+
+  void _syncHomeWidget() {
+    final st = status;
+    if (st == null) return;
+    NativeBridge.updateHomeWidget(
+      actNow: st.activeIncidentCount > 0 ? st.activeIncidentCount : st.metric('noc_act_now'),
+      pending: pending.length,
+      followups: followups.length,
+      noiseCrushed: analytics?.noiseCrushed ?? st.metric('noc_fyi'),
+      shiftMode: st.shiftMode,
+      online: wsConnected,
+    );
+  }
+
+  Future<void> _handleNotificationAction(String actionId, String? payload) async {
+    if (payload == null || payload.isEmpty) return;
+    try {
+      if (actionId == 'cancel_ack' && payload.startsWith('action:')) {
+        await cancelAction(payload.substring(7));
+      } else if (actionId == 'send_ack' && payload.startsWith('action:')) {
+        await sendAction(payload.substring(7));
+      } else if (actionId == 'mark_read' && payload.startsWith('msg:')) {
+        await quickMarkMessageRead(payload.substring(4));
+      } else if (actionId == 'snooze_30' && payload.startsWith('msg:')) {
+        await quickSnoozeMessage(payload.substring(4), minutes: 30);
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> toggleWatchdog(bool enabled) async {
+    watchdogEnabled = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kPrefWatchdog, enabled);
+    return NativeBridge.setWatchdogEnabled(enabled);
+  }
+
+  Future<void> toggleTtsAutoSpeak(bool enabled) async {
+    ttsAutoSpeak = enabled;
+    if (!enabled) await NativeBridge.stopSpeaking();
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kPrefAutoSpeak, enabled);
+  }
+
+  Future<bool> startVoiceCapture() async {
+    final ok = await NativeBridge.startVoiceRecording();
+    isRecordingVoice = ok;
+    notifyListeners();
+    return ok;
+  }
+
+  Future<String?> stopVoiceAndTranscribe() async {
+    if (!isRecordingVoice) return null;
+    isRecordingVoice = false;
+    isTranscribingVoice = true;
+    notifyListeners();
+    try {
+      final bytes = await NativeBridge.stopVoiceRecording();
+      if (bytes == null || bytes.isEmpty) return null;
+      return await api.transcribeVoice(bytes);
+    } finally {
+      isTranscribingVoice = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> stopVoiceAndAskDuet() async {
+    final text = await stopVoiceAndTranscribe();
+    if (text == null || text.isEmpty) {
+      return 'No speech captured — hold mic and speak clearly.';
+    }
+    await sendChatMessage(text);
+    return text;
+  }
+
+  Future<void> speakText(String text) => NativeBridge.speak(text);
+
+  Future<void> stopSpeaking() => NativeBridge.stopSpeaking();
+
+  Future<void> speakMorningBriefing() async {
+    final b = brief;
+    final st = status;
+    final activeInc = incidents.where((i) => i.status == 'active').toList();
+    final buf = StringBuffer();
+    buf.write('Karl Duet briefing. ');
+    if (pending.isNotEmpty) {
+      buf.write('You have ${pending.length} pending VIP approval action. ');
+    }
+    if (followups.isNotEmpty) {
+      buf.write('${followups.length} open follow-ups awaiting your update. ');
+    }
+    if (activeInc.isNotEmpty) {
+      buf.write('${activeInc.length} active critical incidents, led by ${activeInc.first.title}. ');
+    } else {
+      buf.write('No active critical server incidents right now. ');
+    }
+    if (b != null) {
+      buf.write(
+        'Over the last ${b.lookbackHours} hours, ${b.totalProcessed} emails were triaged and ${b.fyiCount} routine alerts were filtered silently.',
+      );
+    } else if (st != null) {
+      buf.write('${st.metric('noc_fyi')} routine alerts filtered today.');
+    }
+    await NativeBridge.speak(buf.toString());
+  }
+
+  Future<String> setShiftMode(String mode) async {
+    await api.setShiftMode(mode);
+    await refreshAll(silent: true);
+    const labels = {
+      'on_shift': 'On-Shift mode active — full NOC & VIP alerts.',
+      'night_watch': 'Night Watch active — 2 NOC Watch muted, Act Now & VIP loud.',
+      'off_shift': 'Off-Shift active — only VIP Boss & multi-server storms break through.',
+      'pto': 'PTO mode active — auto-sends paused & routine alerts silenced.',
+    };
+    return labels[mode] ?? 'Shift mode updated.';
+  }
+
+  Future<CatchupBrief> fetchCatchup({int hours = 8}) => api.getCatchup(hours: hours);
+
+  Future<String> resolveIncident(String key) async {
+    await api.resolveIncident(key);
+    await refreshAll(silent: true);
+    return 'Incident marked resolved.';
+  }
+
+  Future<ShiftHandover> fetchHandover({int hours = 12}) => api.getHandover(hours: hours);
+
+  Future<String> saveRunbookNote({
+    String? id,
+    required String keyword,
+    required String title,
+    required String steps,
+    String replyTemplate = '',
+  }) async {
+    await api.saveRunbookNote(
+      id: id,
+      keyword: keyword,
+      title: title,
+      steps: steps,
+      replyTemplate: replyTemplate,
+    );
+    await refreshAll(silent: true);
+    return 'Runbook note saved!';
+  }
+
+  Future<String> deleteRunbookNote(String id) async {
+    await api.deleteRunbookNote(id);
+    await refreshAll(silent: true);
+    return 'Runbook note removed.';
+  }
+
+  Future<String> quickMarkMessageRead(String messageId, {bool archive = false}) async {
+    await api.quickMarkRead(messageId, archive: archive);
+    return archive ? 'Marked read & archived in Gmail.' : 'Marked read in Gmail.';
+  }
+
+  Future<String> quickSnoozeMessage(
+    String messageId, {
+    int minutes = 30,
+    String subject = '',
+    String sender = '',
+  }) async {
+    await api.quickSnooze(messageId, minutes: minutes, subject: subject, sender: sender);
+    await refreshAll(silent: true);
+    return 'Snoozed for ${minutes}m — added to Follow-Ups!';
+  }
+
+  Future<List<GmailSearchItem>> searchGmail(String query) => api.searchGmail(query);
+
+  Future<RuleProposalPreview> proposeRuleFromEnglish(String instruction) =>
+      api.proposeRule(instruction);
+
+  Future<String> applyProposedRule(Map<String, dynamic> proposal) async {
+    final msg = await api.applyProposedRule(proposal);
+    await refreshAll(silent: true);
+    return msg;
+  }
+
+  Future<String> saveEscalationRoute({
+    String? id,
+    required String teamName,
+    required String keywords,
+    String email = '',
+    String whatsappGroup = '',
+    String noteTemplate = '',
+  }) async {
+    await api.saveEscalationRoute(
+      id: id,
+      teamName: teamName,
+      keywords: keywords,
+      email: email,
+      whatsappGroup: whatsappGroup,
+      noteTemplate: noteTemplate,
+    );
+    await refreshAll(silent: true);
+    return 'Escalation route saved.';
+  }
+
+  Future<String> deleteEscalationRoute(String id) async {
+    await api.deleteEscalationRoute(id);
+    await refreshAll(silent: true);
+    return 'Escalation route removed.';
+  }
+
+  Future<void> testAlertSignature(String signalClass) =>
+      notifications.testSignature(signalClass);
+
+  // --- v3.0 Controllers: Commitments, Monitors, Hands-Free Jarvis Mode ---
+
+  Future<String> scanCommitments() async {
+    final res = await api.scanCommitments();
+    await refreshAll(silent: true);
+    return 'Scanned inbox: ${res['added'] ?? 0} new owed reply(s), ${res['auto_closed'] ?? 0} auto-cleared.';
+  }
+
+  Future<String> markCommitmentDone(String id) async {
+    await api.markCommitmentDone(id);
+    await refreshAll(silent: true);
+    return 'Marked owed reply done.';
+  }
+
+  Future<String> saveMonitor({
+    String? id,
+    required String name,
+    required String url,
+    String method = 'GET',
+    int expectedStatus = 200,
+    bool enabled = true,
+  }) async {
+    await api.saveMonitor(
+      id: id,
+      name: name,
+      url: url,
+      method: method,
+      expectedStatus: expectedStatus,
+      enabled: enabled,
+    );
+    await refreshAll(silent: true);
+    return 'Endpoint monitor saved & checked!';
+  }
+
+  Future<String> checkMonitorsNow() async {
+    final n = await api.checkMonitorsNow();
+    await refreshAll(silent: true);
+    return 'Probed $n endpoint(s).';
+  }
+
+  Future<String> deleteMonitor(String id) async {
+    await api.deleteMonitor(id);
+    await refreshAll(silent: true);
+    return 'Monitor removed.';
+  }
+
+  /// Build concise spoken morning summary text.
+  String buildSpokenBriefingScript() {
+    final activeInc = incidents.where((i) => i.status == 'active').toList();
+    final stalled = blasts.where((b) => b.isStalled).toList();
+    final downMons = monitors.where((m) => m.lastStatus == 'down').toList();
+    final buf = StringBuffer('Karl Duet morning brief. ');
+    if (pending.isNotEmpty) {
+      buf.write('You have ${pending.length} pending VIP approval action. ');
+    }
+    if (commitments.isNotEmpty) {
+      buf.write('${commitments.length} owed replies waiting on you. ');
+    }
+    if (downMons.isNotEmpty) {
+      buf.write('Warning: ${downMons.first.name} endpoint is down. ');
+    }
+    if (stalled.isNotEmpty) {
+      buf.write('Alert: ${stalled.first.account} SMS blast appears stalled. ');
+    }
+    if (activeInc.isNotEmpty) {
+      buf.write('${activeInc.length} active critical incidents, led by ${activeInc.first.title}. ');
+    } else {
+      buf.write('All critical servers are calm right now. ');
+    }
+    if (predictions.isNotEmpty) {
+      buf.write('Early warning: ${predictions.first.title}. ');
+    }
+    buf.write('How can I help? Say a command or say stop to exit.');
+    return buf.toString();
+  }
+
+  /// Zero-Click Hands-Free Jarvis Loop: Speak Brief -> Listen 5.5s -> Whisper -> Execute/Answer -> Speak -> Repeat!
+  Future<void> startJarvisMorningMode() async {
+    if (jarvisActive) return;
+    jarvisActive = true;
+    jarvisPhase = 'speaking';
+    jarvisSubtitle = 'Delivering live morning brief…';
+    notifyListeners();
+
+    try {
+      await NativeBridge.speakAndWait(buildSpokenBriefingScript());
+
+      var emptyTurns = 0;
+      while (jarvisActive && !_disposed) {
+        jarvisPhase = 'listening';
+        jarvisSubtitle = 'Listening… speak naturally (say "stop" to finish)';
+        notifyListeners();
+
+        final started = await startVoiceCapture();
+        if (!started || !jarvisActive) {
+          jarvisSubtitle = 'Microphone permission required — tap Mic once to grant.';
+          break;
+        }
+
+        // Capture a 5.5-second hands-free voice turn (cancellable cleanly if user taps Stop)
+        for (var tick = 0; tick < 22 && jarvisActive && isRecordingVoice; tick++) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        if (!jarvisActive) {
+          if (isRecordingVoice) await NativeBridge.stopVoiceRecording();
+          isRecordingVoice = false;
+          break;
+        }
+
+        jarvisPhase = 'thinking';
+        jarvisSubtitle = 'Transcribing via Groq Whisper…';
+        notifyListeners();
+
+        final spoken = (await stopVoiceAndTranscribe() ?? '').trim();
+        if (!jarvisActive) break;
+
+        if (spoken.isEmpty) {
+          emptyTurns++;
+          if (emptyTurns >= 2) {
+            jarvisSubtitle = 'Standing by — Jarvis Mode ended.';
+            break;
+          }
+          jarvisPhase = 'speaking';
+          jarvisSubtitle = 'Didn\'t catch that — try again or say stop.';
+          notifyListeners();
+          await NativeBridge.speakAndWait('I did not catch that. What would you like me to do?');
+          continue;
+        }
+        emptyTurns = 0;
+        final low = spoken.toLowerCase();
+        jarvisSubtitle = 'Heard: "$spoken"';
+        notifyListeners();
+
+        if (low.contains('stop') ||
+            low.contains('exit') ||
+            low.contains('goodbye') ||
+            low.contains('that\'s all') ||
+            low == 'done') {
+          jarvisPhase = 'speaking';
+          notifyListeners();
+          await NativeBridge.speakAndWait('Standing by. Have a smooth shift.');
+          break;
+        }
+
+        // Fast hands-free voice shortcuts!
+        String replyToSpeak;
+        if (low.contains('mark all') && low.contains('read')) {
+          replyToSpeak = await markInboxRead(scope: 'all_inbox');
+        } else if (low.contains('sync') && low.contains('inbox')) {
+          replyToSpeak = await triggerManualPoll();
+        } else if (low.contains('cancel') && pending.isNotEmpty) {
+          replyToSpeak = await cancelAction(pending.first.id);
+        } else if (low.contains('send') && pending.isNotEmpty) {
+          replyToSpeak = await sendAction(pending.first.id);
+        } else if (low.startsWith('watch ') || low.contains('watch mission')) {
+          final m = await createWatchMission(instruction: spoken);
+          replyToSpeak = 'Watch mission activated: ${m.title}.';
+        } else {
+          await sendChatMessage(spoken);
+          replyToSpeak = chatTurns.isNotEmpty ? chatTurns.last.text : 'Done.';
+        }
+
+        if (!jarvisActive) break;
+        jarvisPhase = 'speaking';
+        jarvisSubtitle = replyToSpeak;
+        notifyListeners();
+        await NativeBridge.speakAndWait(replyToSpeak);
+      }
+    } catch (e) {
+      jarvisSubtitle = 'Jarvis error: $e';
+    } finally {
+      jarvisActive = false;
+      jarvisPhase = 'idle';
+      isRecordingVoice = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> stopJarvisMode() async {
+    jarvisActive = false;
+    jarvisPhase = 'idle';
+    if (isRecordingVoice) {
+      isRecordingVoice = false;
+      await NativeBridge.stopVoiceRecording();
+    }
+    await NativeBridge.stopSpeaking();
+    notifyListeners();
+  }
+
+  // --- v4.0 Controllers: Watch Missions, Writing DNA, Maintenance Shield ---
+
+  Future<WatchMission> createWatchMission({
+    required String instruction,
+    String threadId = '',
+    String senderHint = '',
+    String subjectHint = '',
+  }) async {
+    final created = await api.createMission(
+      instruction: instruction,
+      threadId: threadId,
+      senderHint: senderHint,
+      subjectHint: subjectHint,
+    );
+    await refreshAll(silent: true);
+    return created;
+  }
+
+  Future<void> cancelWatchMission(String id) async {
+    await api.cancelMission(id);
+    await refreshAll(silent: true);
+  }
+
+  Future<WritingDnaProfile> learnWritingDna() async {
+    isLearningDna = true;
+    notifyListeners();
+    try {
+      final profile = await api.learnWritingDna();
+      writingDna = profile;
+      return profile;
+    } finally {
+      isLearningDna = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> toggleWritingDna(bool enabled) async {
+    writingDna = await api.toggleWritingDna(enabled);
+    notifyListeners();
+  }
+
+  Future<void> createOpsEvent({
+    required String kind,
+    required String title,
+    required String entity,
+    required String startsAt,
+    required String endsAt,
+    bool silenceAlerts = true,
+    String notes = '',
+  }) async {
+    await api.createOpsEvent(
+      kind: kind,
+      title: title,
+      entity: entity,
+      startsAt: startsAt,
+      endsAt: endsAt,
+      silenceAlerts: silenceAlerts,
+      notes: notes,
+    );
+    await refreshAll(silent: true);
+  }
+
+  Future<int> scanOpsEvents() async {
+    final added = await api.scanOpsEvents();
+    await refreshAll(silent: true);
+    return added;
+  }
+
+  Future<void> deleteOpsEvent(String id) async {
+    await api.deleteOpsEvent(id);
+    await refreshAll(silent: true);
+  }
+
+  // --- v5.0 Personal Jarvis Controllers ---
+
+  Future<JarvisMemoryItem> addMemory(String content, {String category = ''}) async {
+    final created = await api.createMemory(content, category: category);
+    await refreshAll(silent: true);
+    return created;
+  }
+
+  Future<void> deleteMemory(String id) async {
+    await api.deleteMemory(id);
+    await refreshAll(silent: true);
+  }
+
+  Future<int> mineTribalKnowledge() async {
+    final count = await api.mineTribalKnowledge();
+    await refreshAll(silent: true);
+    return count;
+  }
+
+  Future<PersonalTaskItem> addPersonalTask(String text, {String? category}) async {
+    final created = await api.createPersonalTask(text, category: category);
+    await refreshAll(silent: true);
+    return created;
+  }
+
+  Future<void> completePersonalTask(String id, {bool done = true}) async {
+    await api.completePersonalTask(id, done: done);
+    await refreshAll(silent: true);
+  }
+
+  Future<void> deletePersonalTask(String id) async {
+    await api.deletePersonalTask(id);
+    await refreshAll(silent: true);
+  }
+
+  // --- Always-Active 'Hey Jarvis' Wake-Word Mode (Android Native SpeechRecognizer) ---
+
+  Future<bool> toggleWakeWord(bool enabled) async {
+    if (!NativeBridge.isAndroid) {
+      wakeWordEnabled = false;
+      wakeWordStatus = 'Android only';
+      notifyListeners();
+      return false;
+    }
+    if (!enabled) {
+      wakeWordEnabled = false;
+      _awaitingWakeFollowup = false;
+      wakeWordStatus = 'Off';
+      await NativeBridge.stopWakeWord();
+      notifyListeners();
+      return true;
+    }
+    final ok = await NativeBridge.startWakeWord(_handleWakeWordTranscript);
+    wakeWordEnabled = ok;
+    wakeWordStatus = ok ? 'Listening for "Hey Jarvis"…' : 'Mic permission needed';
+    notifyListeners();
+    return ok;
+  }
+
+  Future<void> _handleWakeWordTranscript(String heard) async {
+    if (!wakeWordEnabled || _wakeProcessing || _disposed) return;
+    final clean = heard.trim();
+    if (clean.isEmpty) return;
+
+    final wakeMatch = RegExp(
+      r'^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:jarvis|karl\s+duet|hey\s+karl)[,:\s]*(.*)$',
+      caseSensitive: false,
+    ).firstMatch(clean);
+
+    String command = '';
+    if (wakeMatch != null) {
+      command = (wakeMatch.group(1) ?? '').trim();
+      if (command.isEmpty) {
+        _wakeProcessing = true;
+        _awaitingWakeFollowup = true;
+        wakeWordStatus = 'Listening…';
+        jarvisSubtitle = 'Listening…';
+        notifyListeners();
+        await NativeBridge.pauseWakeWord(true);
+        await NativeBridge.speakAndWait('Yes, listening.');
+        await NativeBridge.pauseWakeWord(false);
+        _wakeProcessing = false;
+        return;
+      }
+    } else if (_awaitingWakeFollowup) {
+      command = clean;
+      _awaitingWakeFollowup = false;
+    } else {
+      // Ignore ambient speech that didn't call the wake phrase
+      return;
+    }
+
+    _wakeProcessing = true;
+    _awaitingWakeFollowup = false;
+    wakeWordStatus = 'Heard: "$command"';
+    jarvisSubtitle = 'Heard: "$command"';
+    notifyListeners();
+    await NativeBridge.pauseWakeWord(true);
+
+    try {
+      String reply;
+      final cmdLow = command.toLowerCase();
+      if (cmdLow.contains('stop listening') || cmdLow.contains('go to sleep')) {
+        await NativeBridge.speakAndWait('Standing down. Tap Hey Jarvis whenever you need me.');
+        await toggleWakeWord(false);
+        return;
+      } else if (cmdLow.startsWith('watch ')) {
+        final m = await createWatchMission(instruction: command);
+        reply = 'Watch mission active: ${m.title}.';
+      } else if (cmdLow.contains('mark all') && cmdLow.contains('read')) {
+        reply = await markInboxRead(scope: 'all_inbox');
+      } else {
+        await sendChatMessage(command);
+        reply = chatTurns.isNotEmpty ? chatTurns.last.text : 'Done.';
+      }
+      wakeWordStatus = reply;
+      jarvisSubtitle = reply;
+      notifyListeners();
+      await NativeBridge.speakAndWait(reply);
+    } catch (e) {
+      wakeWordStatus = 'Error: $e';
+      notifyListeners();
+    } finally {
+      _wakeProcessing = false;
+      if (wakeWordEnabled && !_disposed) {
+        wakeWordStatus = 'Listening for "Hey Jarvis"…';
+        notifyListeners();
+        await NativeBridge.pauseWakeWord(false);
+      }
+    }
+  }
+
+  void setPushEnabled(bool enabled) {
+    pushNotificationsEnabled = enabled;
+    notifyListeners();
+  }
+
+  Future<void> sendTestPush() => notifications.sendTestPush();
+
+  @override
+  void dispose() {
+    _disposed = true;
+    if (wakeWordEnabled) {
+      NativeBridge.stopWakeWord();
+    }
+    _disconnectWebSocket();
+    _countdownTimer?.cancel();
+    _periodicRefreshTimer?.cancel();
+    super.dispose();
+  }
+}
