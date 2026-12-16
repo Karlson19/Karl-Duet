@@ -4,20 +4,20 @@ Replaces paid/rate-limited cloud STT with 100% local INT8 CTranslate2 faster-whi
 - Built-in Silero VAD (`vad_filter=True`) cuts dead air, pauses, and silence automatically.
 - Zero-edit Disfluency & Filler Scrubber strips 'errrrm', 'hmmmmm', 'uhh', 'umm', repeated stutters,
   and mid-sentence false starts cleanly (inspired by Murmur-Flow / freewispr).
-- Falls back to Groq Whisper only if faster-whisper is not installed locally.
+- Local only: audio never leaves this machine. There is no cloud fallback; if faster-whisper
+  is missing or fails, a clear VoiceTranscriptionError is raised instead.
+  (The model weights are downloaded once from Hugging Face into WHISPER_CACHE_DIR.)
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import re
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
-
-import httpx
 
 from emailbot.logging_setup import get_logger
 
@@ -31,15 +31,20 @@ _CACHED_MODEL_NAME: str = ""
 _FILLER_WORD_RE = re.compile(
     r"(?:^|(?<=[\s,.;:!?-]))"
     r"(?:"
-    r"e+r+m+|e+h+m+|u+h+m*|u+m+h*|h+m+|m+h+m+|a+h+m*|e+r+|o+h+m*"
+    r"e+r+m+|e+h+m+|u+h+m*|u+m+h*|a+h+m*|e+r+|o+h+"
+    # hums as Whisper spells them: 'hmm', 'HMMMMMMM', 'H-M-M-M', 'mm', 'mhm', 'mm-hmm'
+    r"|h(?:-?m)+|m(?:-?m)+|m+-?h+m+"
     r"|you\s+know|i\s+mean"
     r")"
-    r"(?:[\s,.;:-]+|$)",
+    r"(?:[\s,.;:!?-]+|$)",
     re.IGNORECASE,
 )
 
-# Repeated stutter words ('check check the' -> 'check the', 'is is it' -> 'is it')
-_STUTTER_RE = re.compile(r"\b([a-zA-Z']{2,18})(?:[\s,]+\1\b)+", re.IGNORECASE)
+# Repeated stutters and restarted phrases, up to 4 words:
+# 'check check the' -> 'check the', 'did the boss, did the boss email' -> 'did the boss email'
+_STUTTER_RE = re.compile(
+    r"\b((?:[a-zA-Z']{1,18}\s+){0,3}[a-zA-Z']{2,18})(?:[\s,]+\1\b)+", re.IGNORECASE
+)
 
 # Common Whisper hallucination artifacts during silence
 _HALLUCINATION_EXACT = {
@@ -54,7 +59,7 @@ _HALLUCINATION_EXACT = {
 
 
 class VoiceTranscriptionError(Exception):
-    """Raised when both local faster-whisper and fallback transcription fail."""
+    """Raised when local faster-whisper transcription is unavailable or fails."""
 
 
 def clean_spoken_transcript(raw_text: str) -> str:
@@ -79,9 +84,10 @@ def clean_spoken_transcript(raw_text: str) -> str:
 
     if not text or text.lower() in _HALLUCINATION_EXACT:
         return ""
-    # Capitalize first character cleanly
+    # Capitalize the first character, and any sentence whose leading filler was removed
     if len(text) > 1 and text[0].islower():
         text = text[0].upper() + text[1:]
+    text = re.sub(r"([.?!]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text)
     return text
 
 
@@ -94,7 +100,8 @@ def _load_faster_whisper_model(model_size: str) -> Any:
 
         cache_dir = Path(os.getenv("WHISPER_CACHE_DIR", "data/whisper_cache"))
         cache_dir.mkdir(parents=True, exist_ok=True)
-        threads = max(1, min(4, int(os.getenv("WHISPER_CPU_THREADS", "2"))))
+        default_threads = str(min(4, os.cpu_count() or 2))
+        threads = max(1, min(8, int(os.getenv("WHISPER_CPU_THREADS", default_threads))))
         log.info("loading_local_faster_whisper", model=model_size, threads=threads, cache=str(cache_dir))
         _CACHED_MODEL = WhisperModel(
             model_size,
@@ -107,28 +114,59 @@ def _load_faster_whisper_model(model_size: str) -> Any:
         return _CACHED_MODEL
 
 
-def _transcribe_local_sync(audio_bytes: bytes, suffix: str, model_size: str) -> str:
+WHISPER_SAMPLE_RATE = 16000
+
+
+def _decode_audio_16k_mono(audio_bytes: bytes) -> Any:
+    """Decode any container/codec PyAV understands (Telegram OGG/Opus, app M4A/AAC, WAV, MP3)
+    to 16 kHz mono float32, which is what Whisper expects.
+
+    Done here instead of faster_whisper.decode_audio: that helper passes `metadata_errors=` to
+    av.open(), which PyAV 15+ no longer accepts, so every clip failed on current PyAV.
+    """
+    import av  # type: ignore[import-untyped]
+    import numpy as np
+
+    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=WHISPER_SAMPLE_RATE)
+    chunks: list[Any] = []
+    try:
+        with av.open(io.BytesIO(audio_bytes), mode="r") as container:
+            if not container.streams.audio:
+                raise VoiceTranscriptionError("No audio track found in the uploaded clip.")
+            for frame in container.decode(audio=0):
+                frame.pts = None
+                chunks.extend(out.to_ndarray() for out in resampler.resample(frame))
+            chunks.extend(out.to_ndarray() for out in resampler.resample(None))
+    except av.error.FFmpegError as exc:
+        raise VoiceTranscriptionError(f"Could not decode audio clip: {exc}") from exc
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    pcm = np.concatenate(chunks, axis=1).reshape(-1)
+    return pcm.astype(np.float32) / 32768.0
+
+
+def _transcribe_local_sync(audio_bytes: bytes, model_size: str) -> str:
     model = _load_faster_whisper_model(model_size)
-    with tempfile.NamedTemporaryFile(suffix=suffix or ".m4a", delete=True) as tmp:
-        tmp.write(audio_bytes)
-        tmp.flush()
-        segments, _info = model.transcribe(
-            tmp.name,
-            beam_size=1,
-            best_of=1,
-            language="en",
-            condition_on_previous_text=False,
-            vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 400,
-                "speech_pad_ms": 200,
-            },
-            initial_prompt=(
-                "Karl Duet, Jarvis, Ghana, Accra, NALO Solutions, GTBank, Ecobank, CalBank, "
-                "Fidelity, FirstBankGH, Kannel, SMSC, deadend1, Gekpenya, NaloPay, Exness, Bash, Eric."
-            ),
-        )
-        raw_parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
+    audio = _decode_audio_16k_mono(audio_bytes)
+    if audio.size < WHISPER_SAMPLE_RATE // 4:  # under 0.25 s: nothing to transcribe
+        return ""
+    segments, _info = model.transcribe(
+        audio,
+        beam_size=1,
+        best_of=1,
+        language="en",
+        condition_on_previous_text=False,
+        vad_filter=True,
+        vad_parameters={
+            "min_silence_duration_ms": 400,
+            "speech_pad_ms": 200,
+        },
+        initial_prompt=(
+            "Karl Duet, Jarvis, Ghana, Accra, NALO Solutions, GTBank, Ecobank, CalBank, "
+            "Fidelity, FirstBankGH, Kannel, SMSC, deadend1, Gekpenya, NaloPay, Exness, Bash, Eric."
+        ),
+    )
+    raw_parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
     return clean_spoken_transcript(" ".join(raw_parts))
 
 
@@ -141,53 +179,60 @@ async def transcribe_audio_local(
     """Transcribe audio locally using SYSTRAN/faster-whisper (INT8 + Silero VAD + filler scrubber)."""
     if not audio_bytes:
         raise VoiceTranscriptionError("Audio payload is empty.")
-    chosen = (model_size or os.getenv("LOCAL_WHISPER_MODEL", "tiny.en")).strip() or "tiny.en"
-    ext = Path(filename or "voice.m4a").suffix or ".m4a"
-    text = await asyncio.to_thread(_transcribe_local_sync, audio_bytes, ext, chosen)
+    chosen = (model_size or local_whisper_model_name()).strip() or DEFAULT_WHISPER_MODEL
+    text = await asyncio.to_thread(_transcribe_local_sync, audio_bytes, chosen)
     return {"text": text, "provider": f"faster-whisper:{chosen}+silero-vad"}
 
 
-async def transcribe_audio_groq(
+def local_whisper_enabled() -> bool:
+    return os.getenv("LOCAL_WHISPER_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+
+
+# base.en: ~1 s per 10 s voice note on 4 CPU threads, and far more accurate than tiny.en.
+# small.en is the most accurate CPU option (~2.5 s per 10 s note); set LOCAL_WHISPER_MODEL=small.en.
+DEFAULT_WHISPER_MODEL = "base.en"
+
+
+def local_whisper_model_name() -> str:
+    return os.getenv("LOCAL_WHISPER_MODEL", DEFAULT_WHISPER_MODEL).strip() or DEFAULT_WHISPER_MODEL
+
+
+async def transcribe_audio(
     audio_bytes: bytes,
     *,
     filename: str = "voice.m4a",
-    content_type: str = "audio/mp4",
-    api_key: str = "",
-    base_url: str = "https://api.groq.com/openai/v1",
-    model: str = "whisper-large-v3-turbo",
-    timeout: float = 30.0,
 ) -> dict[str, str]:
-    """Primary local-first STT (faster-whisper + Silero VAD + filler scrubber) with optional Groq fallback."""
+    """Transcribe speech 100% locally with SYSTRAN/faster-whisper (no cloud fallback)."""
     if not audio_bytes:
         raise VoiceTranscriptionError("Audio payload is empty.")
-
-    # 1. Primary: 100% local open-source faster-whisper + Silero VAD (0 API cost, pause & filler immune!)
-    use_local = os.getenv("LOCAL_WHISPER_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
-    if use_local:
-        try:
-            return await transcribe_audio_local(audio_bytes, filename=filename)
-        except ImportError:
-            log.debug("faster_whisper_not_installed_falling_back_to_groq")
-        except Exception as exc:
-            log.warning("local_faster_whisper_failed_falling_back", error=str(exc))
-
-    # 2. Secondary fallback: Groq Whisper (if configured) + filler scrubber
-    if not api_key:
+    if not local_whisper_enabled():
+        raise VoiceTranscriptionError("Voice transcription is turned off (LOCAL_WHISPER_ENABLED=false).")
+    try:
+        return await transcribe_audio_local(audio_bytes, filename=filename)
+    except ImportError as exc:
         raise VoiceTranscriptionError(
-            "Local faster-whisper failed and GROQ_API_KEY is not configured as fallback."
+            "Local speech-to-text (faster-whisper) is not installed. "
+            "Run: uv pip install --python .venv/bin/python -e ."
+        ) from exc
+    except VoiceTranscriptionError:
+        raise
+    except Exception as exc:
+        log.warning("local_faster_whisper_failed", error=str(exc))
+        raise VoiceTranscriptionError(f"Local transcription failed: {str(exc)[:200]}") from exc
+
+
+async def warm_up_local_whisper() -> bool:
+    """Load (and on first run, download) the model at startup so the first voice note isn't slow."""
+    if not local_whisper_enabled():
+        return False
+    try:
+        await asyncio.to_thread(_load_faster_whisper_model, local_whisper_model_name())
+        return True
+    except ImportError:
+        log.warning(
+            "faster_whisper_not_installed",
+            message="Voice notes will fail until faster-whisper is installed (uv pip install -e .).",
         )
-
-    url = f"{base_url.rstrip('/')}/audio/transcriptions"
-    files = {"file": (filename or "voice.m4a", audio_bytes, content_type or "audio/mp4")}
-    data = {"model": model, "response_format": "json"}
-    headers = {"Authorization": f"Bearer {api_key}"}
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(url, headers=headers, files=files, data=data)
-
-    if resp.status_code >= 400:
-        raise VoiceTranscriptionError(f"Groq Whisper HTTP {resp.status_code}: {resp.text[:240]}")
-
-    payload = resp.json()
-    text = clean_spoken_transcript(str(payload.get("text") or ""))
-    return {"text": text, "provider": f"groq-fallback:{model}"}
+    except Exception as exc:
+        log.warning("faster_whisper_warmup_failed", error=str(exc))
+    return False

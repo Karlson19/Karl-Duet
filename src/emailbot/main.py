@@ -23,6 +23,7 @@ from emailbot.db import Database, utc_now_iso
 from emailbot.engine.pipeline import EmailPipeline
 from emailbot.events import EventBus
 from emailbot.llm.router import FreeLLMRouter
+from emailbot.llm.voice import warm_up_local_whisper
 from emailbot.logging_setup import configure_logging, get_logger
 from emailbot.mail.base import EmailMessage, MailAuthError
 from emailbot.mail.gmail import GmailProvider
@@ -331,6 +332,9 @@ class EmailBotRunner:
 
             await self.approvals.start()
             await self.pipeline.recover_interrupted_sends()
+            if not self.run_once and (self.settings.api_enabled or self.settings.telegram_bot_token):
+                # Load the local Whisper model in the background so the first voice note is fast
+                self._whisper_warmup = asyncio.create_task(warm_up_local_whisper(), name="whisper-warmup")
 
             if self.run_once:
                 await self.poll_once()

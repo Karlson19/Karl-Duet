@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -279,11 +280,12 @@ async def test_v2_api_endpoints_incidents_runbooks_magic_reply_search_shift_and_
         # 7. Delete Runbook Note
         assert client.delete(f"/api/runbook/{rb_id}", headers=hdrs).status_code == 200
 
-        # 8. Groq Whisper Voice Transcription endpoint (mocked HTTP)
-        with respx.mock:
-            respx.post("https://api.groq.com/openai/v1/audio/transcriptions").mock(
-                return_value=httpx.Response(200, json={"text": "Did Eric email me today?"})
-            )
+        # 8. Local faster-whisper Voice Transcription endpoint (local model mocked; no cloud call)
+        async def _fake_local(audio_bytes: bytes, *, filename: str = "voice.m4a", model_size=None):
+            assert audio_bytes == b"fake-audio-bytes" and filename == "clip.m4a"
+            return {"text": "Did Eric email me today?", "provider": "faster-whisper:base.en+silero-vad"}
+
+        with patch("emailbot.llm.voice.transcribe_audio_local", _fake_local):
             vr = client.post(
                 "/api/voice/transcribe",
                 headers=hdrs,

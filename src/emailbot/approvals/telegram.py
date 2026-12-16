@@ -25,7 +25,7 @@ from telegram.ext import (
 from emailbot.config import Settings
 from emailbot.db import Database, FollowUpItem, PendingAction
 from emailbot.engine.pipeline import RevisionUnavailableError
-from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio_groq
+from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio
 from emailbot.logging_setup import get_logger
 
 if TYPE_CHECKING:
@@ -627,22 +627,17 @@ class TelegramApprovalChannel:
             await update.message.reply_text(f"{prefix}⚠️ Jarvis hit a temporary snag: {str(exc)[:180]}")
 
     async def _on_voice_message(self, update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        """2-Way Telegram Voice Jarvis: downloads voice note -> Groq Whisper -> executes via Karl Duet!"""
+        """2-Way Telegram Voice Jarvis: voice note -> local faster-whisper -> executes via Karl Duet."""
         if not self._is_authorized(update) or not update.message or not self.pipeline:
             return
         voice = update.message.voice or update.message.audio
         if not voice:
             return
-        await update.message.reply_text("🎙️ Listening via Groq Whisper...")
+        await update.message.reply_text("🎙️ Transcribing on your server (local Whisper)...")
         try:
             tg_file = await voice.get_file()
             raw_bytes = bytes(await tg_file.download_as_bytearray())
-            tr = await transcribe_audio_groq(
-                raw_bytes,
-                filename="telegram_voice.ogg",
-                content_type="audio/ogg",
-                api_key=self.settings.groq_api_key,
-            )
+            tr = await transcribe_audio(raw_bytes, filename="telegram_voice.ogg")
             transcript = str(tr.get("text") or "").strip()
             if not transcript:
                 await update.message.reply_text("Could not hear clear speech — try again!")

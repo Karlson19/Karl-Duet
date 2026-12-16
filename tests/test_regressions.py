@@ -390,3 +390,75 @@ async def test_single_telegram_channel_is_isolated_by_composite(tmp_path: Path) 
     boom = SimpleNamespace(notify_system_alert=AsyncMock(side_effect=RuntimeError("telegram down")))
     runner.approvals.channels = [boom]  # type: ignore[attr-defined]
     await runner.approvals.notify_system_alert("x")  # must not raise
+
+
+# --- Voice: local faster-whisper only (no Groq fallback) ---------------------------------
+
+
+def _sine_wav_bytes(seconds: float = 1.0, rate: int = 44100, channels: int = 2) -> bytes:
+    import io
+    import math
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        frame = (
+            int(8000 * math.sin(2 * math.pi * 440 * i / rate)).to_bytes(2, "little", signed=True) * channels
+            for i in range(int(rate * seconds))
+        )
+        w.writeframes(b"".join(frame))
+    return buf.getvalue()
+
+
+def test_voice_decoder_works_on_current_pyav() -> None:
+    """faster_whisper.decode_audio passes metadata_errors=, which PyAV 15+ rejects; ours must not."""
+    pytest.importorskip("av")
+    from emailbot.llm.voice import WHISPER_SAMPLE_RATE, VoiceTranscriptionError, _decode_audio_16k_mono
+
+    audio = _decode_audio_16k_mono(_sine_wav_bytes(1.0))
+    assert audio.dtype.name == "float32"
+    assert abs(audio.size - WHISPER_SAMPLE_RATE) < 400  # 1 s resampled to 16 kHz mono
+    assert 0.1 < float(abs(audio).max()) <= 1.0
+
+    with pytest.raises(VoiceTranscriptionError):
+        _decode_audio_16k_mono(b"definitely not audio")
+
+
+async def test_voice_transcription_never_falls_back_to_groq(monkeypatch) -> None:
+    import respx
+
+    from emailbot.llm import voice
+
+    assert not hasattr(voice, "transcribe_audio_groq")
+
+    async def _not_installed(*_a: Any, **_k: Any) -> dict[str, str]:
+        raise ImportError("faster_whisper")
+
+    monkeypatch.setattr(voice, "transcribe_audio_local", _not_installed)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_should_not_be_used")
+    with respx.mock(assert_all_called=False) as router:  # any outbound HTTP would be recorded here
+        with pytest.raises(voice.VoiceTranscriptionError, match="not installed"):
+            await voice.transcribe_audio(b"abc", filename="telegram_voice.ogg")
+    assert not router.calls
+
+    monkeypatch.setenv("LOCAL_WHISPER_ENABLED", "false")
+    with pytest.raises(voice.VoiceTranscriptionError, match="turned off"):
+        await voice.transcribe_audio(b"abc")
+
+
+def test_filler_scrubber_handles_whisper_spellings_and_restarts() -> None:
+    from emailbot.llm.voice import clean_spoken_transcript as clean
+
+    assert (
+        clean("H-M-M-M-M-M Um, um, Jarvis, um, did the boss, did the boss email me today? "
+              "Ooh, check the GT Bank SMSC report. And um, draft a reply.")
+        == "Jarvis, did the boss email me today? Check the GT Bank SMSC report. And draft a reply."
+    )
+    assert clean("HMMMMMMMMMMMM Jarvis Erm, what's on my plate?") == "Jarvis what's on my plate?"
+    assert clean("Mm-hmm. Hmm? Remind me at six, uhh, at six PM.") == "Remind me at six PM."
+    # real words that merely start like fillers survive
+    assert clean("the error is in the hmac header") == "The error is in the hmac header"
+    assert clean("check the mmap and ohm readings") == "Check the mmap and ohm readings"

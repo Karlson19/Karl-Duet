@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -27,6 +28,10 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
+    private companion object {
+        const val MAX_WAKE_FAILURES = 8
+    }
+
     private val channelName = "karl_duet/native"
     private val micPermReqCode = 4401
 
@@ -38,10 +43,23 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeWordActive = false
     private var wakeWordPaused = false
+    // Wake-word state. One recognition session at a time; the mic has exactly one owner:
+    // the recognizer, the voice recorder, or nobody while TTS is talking (so Jarvis never hears itself).
+    private var recognizerListening = false
+    private var listenStartedAt = 0L
+    private var wakeFailures = 0
+    private var wakeHandoffPending = false
+    private var ttsSpeaking = false
+    private var currentUtteranceId: String? = null
+    private var activityVisible = true
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val restartRunnable = Runnable {
-        if (wakeWordActive && !wakeWordPaused) {
-            beginSpeechRecognitionCycle()
+    private val restartRunnable = Runnable { beginSpeechRecognitionCycle() }
+    private val handoffWatchdog = Runnable {
+        // Dart never acknowledged a phrase we handed it: don't stay deaf forever.
+        if (wakeHandoffPending) {
+            wakeHandoffPending = false
+            wakeWordPaused = false
+            scheduleWakeRestart(300L)
         }
     }
 
@@ -71,22 +89,32 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                             micPermReqCode
                         )
                         result.success(false)
+                    } else if (releaseMicFromRecognizer()) {
+                        // Give the wake-word recognizer a moment to let go of the microphone
+                        mainHandler.postDelayed({ startRecordingFor(result) }, 200L)
                     } else {
-                        result.success(startRecordingInternal())
+                        startRecordingFor(result)
                     }
                 }
 
                 "stopRecording" -> {
-                    result.success(stopRecordingInternal())
+                    val bytes = stopRecordingInternal()
+                    scheduleWakeRestart(400L)
+                    result.success(bytes)
                 }
 
                 "speak" -> {
                     val text = call.argument<String>("text") ?: ""
                     val uttId = call.argument<String>("utteranceId") ?: "kd_tts"
                     if (ttsReady && text.isNotBlank()) {
+                        // Stop listening before talking so the wake word can't hear Jarvis
+                        currentUtteranceId = uttId
+                        ttsSpeaking = true
+                        releaseMicFromRecognizer()
                         tts?.setSpeechRate(1.04f)
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
-                        result.success(true)
+                        val rc = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId) ?: TextToSpeech.ERROR
+                        if (rc == TextToSpeech.ERROR) onUtteranceFinished(uttId, notifyDart = false)
+                        result.success(rc != TextToSpeech.ERROR)
                     } else {
                         result.success(false)
                     }
@@ -94,6 +122,9 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
                 "stopSpeaking" -> {
                     tts?.stop()
+                    currentUtteranceId = null
+                    ttsSpeaking = false
+                    scheduleWakeRestart(400L)
                     result.success(null)
                 }
 
@@ -144,9 +175,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     } else if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                         result.success(false)
                     } else {
+                        if (!wakeWordActive) wakeFailures = 0
                         wakeWordActive = true
                         wakeWordPaused = false
-                        beginSpeechRecognitionCycle()
+                        wakeHandoffPending = false
+                        // Idempotent: never stacks a second session on a live one
+                        scheduleWakeRestart(0L)
                         result.success(true)
                     }
                 }
@@ -158,16 +192,10 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
                 "pauseWakeWord" -> {
                     val paused = call.argument<Boolean>("paused") ?: false
+                    wakeHandoffPending = false
+                    mainHandler.removeCallbacks(handoffWatchdog)
                     wakeWordPaused = paused
-                    if (paused) {
-                        mainHandler.removeCallbacks(restartRunnable)
-                        try {
-                            speechRecognizer?.cancel()
-                        } catch (_: Exception) {
-                        }
-                    } else if (wakeWordActive) {
-                        scheduleWakeRestart(450L)
-                    }
+                    if (paused) releaseMicFromRecognizer() else scheduleWakeRestart(350L)
                     result.success(true)
                 }
 
@@ -196,18 +224,27 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale.US
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
+                override fun onStart(utteranceId: String?) {
                     runOnUiThread {
-                        methodChannel?.invokeMethod("onTtsDone", utteranceId ?: "")
+                        if (utteranceId == currentUtteranceId) {
+                            ttsSpeaking = true
+                            releaseMicFromRecognizer()
+                        }
                     }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    runOnUiThread { onUtteranceFinished(utteranceId) }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    runOnUiThread {
-                        methodChannel?.invokeMethod("onTtsDone", utteranceId ?: "")
-                    }
+                    runOnUiThread { onUtteranceFinished(utteranceId) }
+                }
+
+                // Called instead of onDone when speech is cut off (stopSpeaking / QUEUE_FLUSH)
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    runOnUiThread { onUtteranceFinished(utteranceId) }
                 }
             })
             ttsReady = true
@@ -312,71 +349,166 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         return s
     }
 
+    private fun startRecordingFor(result: MethodChannel.Result) {
+        val ok = startRecordingInternal()
+        if (!ok) scheduleWakeRestart(400L)
+        result.success(ok)
+    }
+
+    private fun onUtteranceFinished(utteranceId: String?, notifyDart: Boolean = true) {
+        if (utteranceId == null || utteranceId == currentUtteranceId) {
+            currentUtteranceId = null
+            ttsSpeaking = false
+            scheduleWakeRestart(400L)
+        }
+        if (notifyDart) methodChannel?.invokeMethod("onTtsDone", utteranceId ?: "")
+    }
+
+    private fun canListenNow(): Boolean =
+        wakeWordActive && !wakeWordPaused && !ttsSpeaking && recorder == null && activityVisible
+
+    /** Ends an in-progress recognition so the mic is free. Returns true if it was listening. */
+    private fun releaseMicFromRecognizer(): Boolean {
+        mainHandler.removeCallbacks(restartRunnable)
+        val wasListening = recognizerListening
+        recognizerListening = false
+        if (wasListening) {
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+        return wasListening
+    }
+
     private fun scheduleWakeRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
-        if (wakeWordActive && !wakeWordPaused) {
+        if (canListenNow()) {
             mainHandler.postDelayed(restartRunnable, delayMs)
         }
     }
 
-    private fun beginSpeechRecognitionCycle() {
-        runOnUiThread {
-            if (!wakeWordActive || wakeWordPaused) return@runOnUiThread
-            try {
-                if (speechRecognizer == null) {
-                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-                    speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-                        override fun onReadyForSpeech(params: Bundle?) {}
-                        override fun onBeginningOfSpeech() {}
-                        override fun onRmsChanged(rmsdB: Float) {}
-                        override fun onBufferReceived(buffer: ByteArray?) {}
-                        override fun onEndOfSpeech() {}
-                        override fun onPartialResults(partialResults: Bundle?) {}
-                        override fun onEvent(eventType: Int, params: Bundle?) {}
+    private fun destroyRecognizer() {
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+        recognizerListening = false
+    }
 
-                        override fun onError(error: Int) {
-                            // Backoff slightly on busy/no-match errors and keep listening silently
-                            val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 550L
-                            scheduleWakeRestart(delay)
-                        }
+    /** Turn wake-word off natively and tell Dart why, so the toggle never shows ON while deaf. */
+    private fun disableWakeWord(reason: String) {
+        stopWakeWordInternal()
+        methodChannel?.invokeMethod("onWakeWordState", mapOf("active" to false, "reason" to reason))
+    }
 
-                        override fun onResults(results: Bundle?) {
-                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            val raw = matches?.firstOrNull()?.trim() ?: ""
-                            val clean = scrubSpeechFillers(raw)
-                            if (clean.isNotEmpty()) {
-                                methodChannel?.invokeMethod("onWakeWordHeard", clean)
-                            }
-                            scheduleWakeRestart(600L)
-                        }
-                    })
-                }
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                }
-                speechRecognizer?.startListening(intent)
-            } catch (_: Exception) {
-                scheduleWakeRestart(1500L)
+    private fun onWakeFailure(error: Int, recreate: Boolean) {
+        wakeFailures++
+        if (recreate) destroyRecognizer()
+        if (wakeFailures >= MAX_WAKE_FAILURES) {
+            disableWakeWord("Speech recognizer keeps failing (code $error). Tap Hey Jarvis to retry.")
+            return
+        }
+        // 1 s, 2 s, 4 s, 8 s, then 15 s: no more 0.5 s start/stop storms
+        val backoff = minOf(1000L shl (wakeFailures - 1).coerceAtMost(4), 15000L)
+        scheduleWakeRestart(backoff)
+    }
+
+    private val wakeListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onError(error: Int) {
+            if (!recognizerListening) return // late callback from a session we cancelled
+            recognizerListening = false
+            val listenedFor = SystemClock.elapsedRealtime() - listenStartedAt
+            when (error) {
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    disableWakeWord("Microphone permission is off. Allow it, then tap Hey Jarvis again.")
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    if (listenedFor >= 700L) {
+                        wakeFailures = 0 // normal silence: just listen again
+                        scheduleWakeRestart(250L)
+                    } else {
+                        onWakeFailure(error, recreate = false) // ended instantly: something else holds the mic
+                    }
+                else -> onWakeFailure(error, recreate = true) // busy/client/server: start from a fresh recognizer
             }
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (!recognizerListening) return
+            recognizerListening = false
+            wakeFailures = 0
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            val clean = scrubSpeechFillers(matches?.firstOrNull()?.trim() ?: "")
+            if (clean.isEmpty()) {
+                scheduleWakeRestart(250L)
+                return
+            }
+            // Hand the phrase to Dart and stay paused until it answers (resume or pause),
+            // so we never restart mid-turn and get cancelled a moment later.
+            wakeWordPaused = true
+            wakeHandoffPending = true
+            mainHandler.removeCallbacks(handoffWatchdog)
+            mainHandler.postDelayed(handoffWatchdog, 15000L)
+            methodChannel?.invokeMethod("onWakeWordHeard", clean)
+        }
+    }
+
+    private fun beginSpeechRecognitionCycle() {
+        if (!canListenNow() || recognizerListening) return
+        try {
+            val recognizer = speechRecognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also {
+                it.setRecognitionListener(wakeListener)
+                speechRecognizer = it
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            }
+            recognizerListening = true
+            listenStartedAt = SystemClock.elapsedRealtime()
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            recognizerListening = false
+            onWakeFailure(-1, recreate = true)
         }
     }
 
     private fun stopWakeWordInternal() {
         wakeWordActive = false
         wakeWordPaused = false
+        wakeHandoffPending = false
+        wakeFailures = 0
         mainHandler.removeCallbacks(restartRunnable)
-        runOnUiThread {
-            try {
-                speechRecognizer?.cancel()
-                speechRecognizer?.destroy()
-            } catch (_: Exception) {
-            }
-            speechRecognizer = null
-        }
+        mainHandler.removeCallbacks(handoffWatchdog)
+        destroyRecognizer()
+    }
+
+    // Android only lets an app use the mic while it is on screen (no microphone foreground service
+    // here), so pause listening in the background instead of failing and restarting all night.
+    override fun onStart() {
+        super.onStart()
+        activityVisible = true
+        scheduleWakeRestart(500L)
+    }
+
+    override fun onStop() {
+        activityVisible = false
+        releaseMicFromRecognizer()
+        super.onStop()
     }
 
     override fun onDestroy() {

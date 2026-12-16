@@ -21,7 +21,7 @@ A lightweight, 24/7 self-hosted AI email assistant, NOC operations console, and 
 - **Boss SLA & Silence Radar + Follow-Up Nudges:** Tracks every thread where you acknowledged or were mentioned and offers 1-tap interim status updates so nothing slips through the cracks.
 
 ### 3. Personal Jarvis & Local Open-Source Voice STT
-- **Local `SYSTRAN/faster-whisper` + Silero VAD (`vad_filter=True`):** Runs 100% locally in Docker (zero cloud STT cost) and automatically ignores pauses plus scrubs spoken fillers (`"errrrm"`, `"hmmmmm"`, `"uh"`, `"um"`, repeated stutters). Falls back to Groq Whisper only if disabled/unavailable.
+- **Local `SYSTRAN/faster-whisper` + Silero VAD (`vad_filter=True`):** Runs 100% locally in Docker (zero cloud STT cost) and automatically ignores pauses plus scrubs spoken fillers (`"errrrm"`, `"hmmmmm"`, `"uh"`, `"um"`, repeated stutters). No cloud fallback: voice never leaves your server. Default model `base.en` (~1 s per 10 s note on 4 CPU threads); set `LOCAL_WHISPER_MODEL=small.en` for the best accuracy.
 - **Always-Active `"Hey Jarvis"` Wake-Word Mode (Android):** Hands-free voice assistant with live **Ghana/World Time**, **Accra/Ghana Rain & Weather Forecast** (Open-Meteo, no API key), **Trending Ghana News** (RSS, no API key), and **Smart Schedule Planner**.
 - **2-Way Telegram Pocket Jarvis:** Send voice notes or free text directly to your Telegram bot, plus `/remember`, `/memories`, `/remind`, `/tasks`, `/sla`, `/who`, `/eod`, `/brief`, `/status`, `/pause`, `/quiet`.
 - **Jarvis Long-Term Memory Vault, Auto-Mined Tribal Knowledge ("Who Owns What"), Personal Reminders, 1-Tap End-of-Day Wrap-Up, and One-Thumb Speed Triage Swipe Deck.**

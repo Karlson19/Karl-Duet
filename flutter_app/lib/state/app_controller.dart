@@ -42,8 +42,13 @@ class AppController extends ChangeNotifier {
   String jarvisSubtitle = '';
   bool wakeWordEnabled = false;
   String wakeWordStatus = 'Off';
-  bool _awaitingWakeFollowup = false;
   bool _wakeProcessing = false;
+  bool _wakeToggleBusy = false;
+  DateTime? _wakeFollowupUntil;
+
+  /// After "Hey Jarvis" alone, how long the next phrase counts as the command.
+  @visibleForTesting
+  Duration wakeFollowupWindow = const Duration(seconds: 10);
   bool pushNotificationsEnabled = true;
   bool watchdogEnabled = false;
   bool ttsAutoSpeak = false;
@@ -835,6 +840,9 @@ class AppController extends ChangeNotifier {
     jarvisPhase = 'speaking';
     jarvisSubtitle = 'Delivering live morning brief…';
     notifyListeners();
+    // Jarvis mode records with the mic itself: keep the wake-word recognizer off until it ends
+    _wakeFollowupUntil = null;
+    if (wakeWordEnabled) await NativeBridge.pauseWakeWord(true);
 
     try {
       await NativeBridge.speakAndWait(buildSpokenBriefingScript());
@@ -862,7 +870,7 @@ class AppController extends ChangeNotifier {
         }
 
         jarvisPhase = 'thinking';
-        jarvisSubtitle = 'Transcribing via Groq Whisper…';
+        jarvisSubtitle = 'Transcribing on your server…';
         notifyListeners();
 
         final spoken = (await stopVoiceAndTranscribe() ?? '').trim();
@@ -927,6 +935,7 @@ class AppController extends ChangeNotifier {
       jarvisPhase = 'idle';
       isRecordingVoice = false;
       if (!_disposed) notifyListeners();
+      await _resumeWakeWord();
     }
   }
 
@@ -1058,60 +1067,98 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    if (!enabled) {
-      wakeWordEnabled = false;
-      _awaitingWakeFollowup = false;
-      wakeWordStatus = 'Off';
-      await NativeBridge.stopWakeWord();
+    // A quick double tap used to start two recognizer sessions on one mic, which made the
+    // listener flip on and off by itself. Ignore taps while a start/stop is still in flight.
+    if (_wakeToggleBusy) return wakeWordEnabled;
+    if (enabled == wakeWordEnabled) return true;
+    _wakeToggleBusy = true;
+    try {
+      if (!enabled) {
+        wakeWordEnabled = false;
+        _wakeFollowupUntil = null;
+        _wakeProcessing = false;
+        wakeWordStatus = 'Off';
+        notifyListeners();
+        await NativeBridge.stopWakeWord();
+        return true;
+      }
+      // One owner for the microphone: hands-free Jarvis mode and the wake word can't both listen.
+      if (jarvisActive) await stopJarvisMode();
+      wakeWordStatus = 'Starting…';
       notifyListeners();
-      return true;
+      final ok = await NativeBridge.startWakeWord(
+        _handleWakeWordTranscript,
+        onState: _onNativeWakeWordState,
+      );
+      wakeWordEnabled = ok;
+      wakeWordStatus = ok ? 'Listening for "Hey Jarvis"…' : 'Mic permission needed: allow it, then tap again';
+      notifyListeners();
+      return ok;
+    } finally {
+      _wakeToggleBusy = false;
     }
-    final ok = await NativeBridge.startWakeWord(_handleWakeWordTranscript);
-    wakeWordEnabled = ok;
-    wakeWordStatus = ok ? 'Listening for "Hey Jarvis"…' : 'Mic permission needed';
+  }
+
+  void _onNativeWakeWordState(bool active, String reason) {
+    if (active || _disposed) return;
+    wakeWordEnabled = false;
+    _wakeFollowupUntil = null;
+    _wakeProcessing = false;
+    wakeWordStatus = reason.isEmpty ? 'Off' : reason;
     notifyListeners();
-    return ok;
+  }
+
+  /// Native resumes listening only when told to, so every path must end in a resume or a stop.
+  Future<void> _resumeWakeWord() async {
+    if (!wakeWordEnabled || _disposed || jarvisActive) return;
+    wakeWordStatus = _wakeFollowupUntil != null ? 'Listening…' : 'Listening for "Hey Jarvis"…';
+    notifyListeners();
+    await NativeBridge.pauseWakeWord(false);
+  }
+
+  /// Returns the command addressed to Jarvis, '' for the wake phrase alone, or null for ambient speech.
+  String? _extractWakeCommand(String clean) {
+    if (clean.isEmpty) return null;
+    final wakeMatch = RegExp(
+      r'^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:jarvis|karl\s+duet|hey\s+karl)[,:.!?\s]*(.*)$',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (wakeMatch != null) return (wakeMatch.group(1) ?? '').trim();
+    final until = _wakeFollowupUntil;
+    _wakeFollowupUntil = null;
+    if (until != null && DateTime.now().isBefore(until)) return clean;
+    return null;
   }
 
   Future<void> _handleWakeWordTranscript(String heard) async {
-    if (!wakeWordEnabled || _wakeProcessing || _disposed) return;
-    final clean = heard.trim();
-    if (clean.isEmpty) return;
+    // Jarvis mode owns the mic, or we're already handling a phrase: native is paused, nothing to do.
+    if (!wakeWordEnabled || _wakeProcessing || jarvisActive || _disposed) return;
 
-    final wakeMatch = RegExp(
-      r'^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:jarvis|karl\s+duet|hey\s+karl)[,:\s]*(.*)$',
-      caseSensitive: false,
-    ).firstMatch(clean);
-
-    String command = '';
-    if (wakeMatch != null) {
-      command = (wakeMatch.group(1) ?? '').trim();
-      if (command.isEmpty) {
-        _wakeProcessing = true;
-        _awaitingWakeFollowup = true;
-        wakeWordStatus = 'Listening…';
-        jarvisSubtitle = 'Listening…';
-        notifyListeners();
-        await NativeBridge.pauseWakeWord(true);
-        await NativeBridge.speakAndWait('Yes, listening.');
-        await NativeBridge.pauseWakeWord(false);
-        _wakeProcessing = false;
-        return;
-      }
-    } else if (_awaitingWakeFollowup) {
-      command = clean;
-      _awaitingWakeFollowup = false;
-    } else {
-      // Ignore ambient speech that didn't call the wake phrase
+    final command = _extractWakeCommand(heard.trim());
+    if (command == null) {
+      await _resumeWakeWord(); // ambient speech that wasn't for Jarvis
       return;
     }
 
     _wakeProcessing = true;
-    _awaitingWakeFollowup = false;
+    await NativeBridge.pauseWakeWord(true); // acknowledge the hand-off: we own this turn
+    if (command.isEmpty) {
+      try {
+        wakeWordStatus = 'Listening…';
+        jarvisSubtitle = 'Listening…';
+        notifyListeners();
+        await NativeBridge.speakAndWait('Yes, listening.');
+        _wakeFollowupUntil = DateTime.now().add(wakeFollowupWindow);
+      } finally {
+        _wakeProcessing = false;
+        await _resumeWakeWord();
+      }
+      return;
+    }
+
     wakeWordStatus = 'Heard: "$command"';
     jarvisSubtitle = 'Heard: "$command"';
     notifyListeners();
-    await NativeBridge.pauseWakeWord(true);
 
     try {
       String reply;
@@ -1138,11 +1185,7 @@ class AppController extends ChangeNotifier {
       notifyListeners();
     } finally {
       _wakeProcessing = false;
-      if (wakeWordEnabled && !_disposed) {
-        wakeWordStatus = 'Listening for "Hey Jarvis"…';
-        notifyListeners();
-        await NativeBridge.pauseWakeWord(false);
-      }
+      await _resumeWakeWord();
     }
   }
 

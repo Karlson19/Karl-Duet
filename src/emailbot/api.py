@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from emailbot import __version__
 from emailbot.config import RulesConfig, Settings, save_rules
 from emailbot.engine.pipeline import EmailPipeline, RevisionUnavailableError
-from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio_groq
+from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio
 from emailbot.logging_setup import get_logger
 from emailbot.mail.report_formatter import format_structured_report
 from emailbot.security.sanitizer import sanitize_email_content
@@ -498,7 +498,7 @@ def create_api_app(
         request: Request,
         x_audio_filename: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Accept raw audio bytes OR JSON {audio_b64, filename, content_type} and transcribe via Groq Whisper."""
+        """Accept raw audio bytes OR JSON {audio_b64, filename} and transcribe locally (faster-whisper)."""
         ct = (request.headers.get("content-type") or "").lower()
         if "application/json" in ct:
             payload = await request.json()
@@ -508,22 +508,15 @@ def create_api_app(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}")
             filename = str(payload.get("filename") or "voice.m4a")
-            mime = str(payload.get("content_type") or "audio/mp4")
         else:
             audio_bytes = await request.body()
             filename = x_audio_filename or "voice.m4a"
-            mime = ct.split(";")[0] if ct else "audio/mp4"
 
         if len(audio_bytes) > 12 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Audio clip too large (max 12MB).")
 
         try:
-            return await transcribe_audio_groq(
-                audio_bytes,
-                filename=filename,
-                content_type=mime,
-                api_key=settings.groq_api_key,
-            )
+            return await transcribe_audio(audio_bytes, filename=filename)
         except VoiceTranscriptionError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 

@@ -11,6 +11,7 @@ class NativeBridge {
   static final Map<String, Completer<void>> _ttsWaiters = {};
   static int _uttSeq = 0;
   static void Function(String text)? _onWakeWordHeard;
+  static void Function(bool active, String reason)? _onWakeWordState;
 
   static bool get isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -27,15 +28,25 @@ class NativeBridge {
         if (text.isNotEmpty) {
           _onWakeWordHeard?.call(text);
         }
+      } else if (call.method == 'onWakeWordState') {
+        // Native turned wake-word off by itself (mic permission revoked, recognizer keeps failing)
+        final args = call.arguments is Map ? call.arguments as Map : const {};
+        _onWakeWordState?.call(args['active'] == true, (args['reason'] ?? '').toString());
       }
     });
   }
 
   /// Start always-active Android on-device Wake-Word ('Hey Jarvis') continuous listener.
-  static Future<bool> startWakeWord(void Function(String text) onHeard) async {
+  /// Native pauses itself after every phrase it hands to [onHeard]; the caller must answer with
+  /// [pauseWakeWord] (false to keep listening, true while it handles the phrase).
+  static Future<bool> startWakeWord(
+    void Function(String text) onHeard, {
+    void Function(bool active, String reason)? onState,
+  }) async {
     if (!isAndroid) return false;
     _ensureHandler();
     _onWakeWordHeard = onHeard;
+    _onWakeWordState = onState;
     try {
       final ok = await _channel.invokeMethod<bool>('startWakeWord');
       return ok == true;
@@ -46,6 +57,7 @@ class NativeBridge {
 
   static Future<void> stopWakeWord() async {
     _onWakeWordHeard = null;
+    _onWakeWordState = null;
     if (!isAndroid) return;
     try {
       await _channel.invokeMethod<bool>('stopWakeWord');
