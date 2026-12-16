@@ -174,6 +174,7 @@ class TestDeviceActionDetection:
             "contact": "",
             "direct": True,
             "speaker": False,
+            "sim": "",
         }
 
         r_dial_only = detect_device_action("Dial 055 123 4567")
@@ -189,6 +190,7 @@ class TestDeviceActionDetection:
             "contact": "Mom",
             "direct": True,
             "speaker": False,
+            "sim": "",
         }
 
         r_give = detect_device_action("Can you give Kwame Mensah a call on speaker?")
@@ -199,7 +201,35 @@ class TestDeviceActionDetection:
             "contact": "Kwame Mensah",
             "direct": True,
             "speaker": True,
+            "sim": "",
         }
+
+        r_mtn = detect_device_action("Call mummy on MTN")
+        assert r_mtn is not None
+        assert r_mtn["device_action"] == {
+            "type": "call_dial",
+            "number": "",
+            "contact": "mummy",
+            "direct": True,
+            "speaker": False,
+            "sim": "mtn",
+        }
+
+        r_telecel = detect_device_action("Place a call to Eric using Vodafone on speaker")
+        assert r_telecel is not None
+        assert r_telecel["device_action"] == {
+            "type": "call_dial",
+            "number": "",
+            "contact": "Eric",
+            "direct": True,
+            "speaker": True,
+            "sim": "telecel",
+        }
+
+        r_sim2 = detect_device_action("Call 055 123 4567 on SIM 2")
+        assert r_sim2 is not None
+        assert r_sim2["device_action"]["number"] == "0551234567"
+        assert r_sim2["device_action"]["sim"] == "sim2"
 
         r_boss = detect_device_action("Ring my boss please")
         assert r_boss is not None
@@ -415,7 +445,8 @@ async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_
         assert spot_resp["device_action"]["query"] == "Afrobeats"
         assert spot_resp["device_action"]["spotify_uri"] == "spotify:playlist:37i9dQZF1DWYkaDif7Ztbp:play"
 
-        # Memory Vault phone fallback for calling a contact by name
+        # Memory Vault phone fallback + default SIM preference
+        await pipeline.chat_with_agent("Remember that my default SIM is MTN")
         await pipeline.chat_with_agent("Remember that Mom's number is 0551234567")
         call_resp = await pipeline.chat_with_agent("Place a call to Mom")
         assert call_resp["provider"] == "jarvis_device"
@@ -423,6 +454,7 @@ async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_
         assert call_resp["device_action"]["contact"] == "Mom"
         assert call_resp["device_action"]["direct"] is True
         assert call_resp["device_action"]["fallback_number"] == "0551234567"
+        assert call_resp["device_action"]["default_sim"] == "mtn"
         assert len(calls) == 0
     finally:
         await db.close()

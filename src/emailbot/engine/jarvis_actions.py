@@ -74,6 +74,66 @@ def _clean_tail(text: str) -> str:
     return re.sub(r"[\s.?!,;:]+$", "", (text or "").strip())
 
 
+def _extract_sim_preference(text: str) -> tuple[str, str]:
+    """Extract Dual-SIM carrier/slot preference (e.g. 'on MTN', 'using Telecel', 'on SIM 2') from a call command."""
+    s = (text or "").strip()
+    sim_re = re.compile(
+        r"\b(?:on|using|via|with|from)\s+(?:my\s+)?"
+        r"(mtn|telecel|vodafone|voda|airteltigo|airtel\s*tigo|at|tigo|airtel|glo|"
+        r"sim\s*1|sim\s*one|first\s+sim|sim\s*2|sim\s*two|second\s+sim)"
+        r"(?:\s+(?:sim|line|network|card|number))?\b",
+        re.IGNORECASE,
+    )
+    m = sim_re.search(s)
+    if not m:
+        return s, ""
+    raw_sim = re.sub(r"\s+", " ", (m.group(1) or "").strip().lower())
+    sim_map = {
+        "mtn": "mtn",
+        "telecel": "telecel",
+        "vodafone": "telecel",
+        "voda": "telecel",
+        "airteltigo": "airteltigo",
+        "airtel tigo": "airteltigo",
+        "at": "airteltigo",
+        "tigo": "airteltigo",
+        "airtel": "airteltigo",
+        "glo": "glo",
+        "sim 1": "sim1",
+        "sim1": "sim1",
+        "sim one": "sim1",
+        "first sim": "sim1",
+        "sim 2": "sim2",
+        "sim2": "sim2",
+        "sim two": "sim2",
+        "second sim": "sim2",
+    }
+    norm_sim = sim_map.get(raw_sim, raw_sim)
+    cleaned = (s[: m.start()] + " " + s[m.end() :]).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return _clean_tail(cleaned), norm_sim
+
+
+def lookup_memory_default_sim(memories: list[dict[str, Any]]) -> str:
+    """Check Jarvis Memory Vault for a saved default calling SIM (e.g. 'my default SIM is MTN')."""
+    for mem in memories:
+        blob = f"{mem.get('subject_key', '')} {mem.get('content', '')}".lower()
+        if any(kw in blob for kw in ("default sim", "primary sim", "calling sim", "calls on", "call on", "sim for calls")):
+            for needle, tag in (
+                ("mtn", "mtn"),
+                ("telecel", "telecel"),
+                ("vodafone", "telecel"),
+                ("airteltigo", "airteltigo"),
+                ("sim 1", "sim1"),
+                ("sim1", "sim1"),
+                ("sim 2", "sim2"),
+                ("sim2", "sim2"),
+            ):
+                if needle in blob:
+                    return tag
+    return ""
+
+
 def _parse_clock_time(hour_s: str, min_s: str | None, ampm: str | None) -> tuple[int, int] | None:
     try:
         hr = int(hour_s)
@@ -301,14 +361,14 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
                         f"WhatsApp {contact}",
                     )
 
-    # --- J. Place a Phone Call (by Number OR Contact Name, Hands-Free!) ---
+    # --- J. Place a Phone Call (by Number OR Contact Name, Dual-SIM & Hands-Free!) ---
     call_target = ""
     is_dial_only = False
     wants_speaker = bool(re.search(r"\b(?:on\s+)?speaker(?:phone)?\b", low))
 
     m_give_call = re.match(
         r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:i\s+(?:want|need)\s+to\s+)?"
-        r"give\s+(.+?)\s+a\s+(?:quick\s+)?(?:phone\s+)?call(?:\s+(?:now|right\s+now|please|on\s+speaker(?:phone)?))?[.?!]*$",
+        r"give\s+(.+?)\s+a\s+(?:quick\s+)?(?:phone\s+)?call(.*)$",
         raw,
         re.IGNORECASE,
     )
@@ -319,12 +379,18 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
         raw,
         re.IGNORECASE,
     )
+    sim_pref = ""
     if m_give_call:
         call_target = _clean_tail(m_give_call.group(1))
+        tail = _clean_tail(m_give_call.group(2) or "")
+        _, sim_pref = _extract_sim_preference(tail)
+        if not sim_pref:
+            call_target, sim_pref = _extract_sim_preference(call_target)
     elif m_call:
         verb = (m_call.group(1) or "").lower().strip()
         is_dial_only = verb == "dial"
         call_target = _clean_tail(m_call.group(2))
+        call_target, sim_pref = _extract_sim_preference(call_target)
 
     if call_target:
         # Strip trailing polite/modifier phrases like "for me", "right now", "on speaker", "mobile"
@@ -336,24 +402,37 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
             flags=re.IGNORECASE,
         ).strip()
         call_target = _clean_tail(call_target)
+        # Re-check SIM preference in case "on speaker" was between contact and SIM
+        if not sim_pref:
+            call_target, sim_pref = _extract_sim_preference(call_target)
+        sim_display_map = {
+            "mtn": "MTN",
+            "telecel": "Telecel",
+            "airteltigo": "AT",
+            "glo": "Glo",
+            "sim1": "SIM 1",
+            "sim2": "SIM 2",
+        }
+        sim_suffix = f" on {sim_display_map.get(sim_pref, sim_pref.upper())}" if sim_pref else ""
 
-        # Case 1: Explicit phone number (e.g. "Place a call to 055 123 4567" or "Call +233551234567")
+        # Case 1: Explicit phone number (e.g. "Place a call to 055 123 4567 on MTN")
         if re.fullmatch(r"[+\d][\d\s().-]{2,20}", call_target):
             num = re.sub(r"[^\d+]", "", call_target)
             if len(re.sub(r"[^\d]", "", num)) >= 3:
                 return _resp(
-                    f"Opening your dialer with {num}." if is_dial_only else f"Calling {num}.",
+                    f"Opening your dialer with {num}." if is_dial_only else f"Calling {num}{sim_suffix}.",
                     {
                         "type": "call_dial",
                         "number": num,
                         "contact": "",
                         "direct": not is_dial_only,
                         "speaker": wants_speaker,
+                        "sim": sim_pref,
                     },
-                    f"{'Dial' if is_dial_only else 'Call'} {num}",
+                    f"{'Dial' if is_dial_only else 'Call'} {num}{sim_suffix}",
                 )
 
-        # Case 2: Contact name (e.g. "Place a call to Mom", "Call Eric Awudi", "Ring my boss")
+        # Case 2: Contact name (e.g. "Call mummy on MTN", "Place a call to Eric", "Ring my boss")
         target_low = call_target.lower()
         first_word = target_low.split()[0] if target_low else ""
         blocked_first = {
@@ -385,15 +464,16 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9 .'-]{1,41}", effective_contact)
         ):
             return _resp(
-                f"Placing a call to {effective_contact}." if not is_dial_only else f"Looking up {effective_contact} in your contacts.",
+                f"Placing a call to {effective_contact}{sim_suffix}." if not is_dial_only else f"Looking up {effective_contact} in your contacts.",
                 {
                     "type": "call_dial",
                     "number": "",
                     "contact": effective_contact,
                     "direct": not is_dial_only,
                     "speaker": wants_speaker,
+                    "sim": sim_pref,
                 },
-                f"Call {effective_contact}",
+                f"Call {effective_contact}{sim_suffix}",
             )
 
     # --- K. Open Any Installed App ---

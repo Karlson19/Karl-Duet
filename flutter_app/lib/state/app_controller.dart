@@ -64,6 +64,8 @@ class AppController extends ChangeNotifier {
   bool _wakeProcessing = false;
   bool _wakeToggleBusy = false;
   DateTime? _wakeFollowupUntil;
+  List<Map<String, dynamic>> _pendingDeviceSuggestions = const [];
+  DateTime? _pendingSuggestionsExpiresAt;
 
   /// After "Hey Jarvis" alone, how long the next phrase counts as the command.
   @visibleForTesting
@@ -501,6 +503,133 @@ class AppController extends ChangeNotifier {
   static const _kBusyAnswer = 'Still working on your last question. Give me a second.';
   static const _kOfflineAnswer = "I couldn't reach your server just now. Try again in a moment.";
 
+  static String _extractSpokenSim(String low) {
+    final m = RegExp(
+      r'\b(?:on|using|via|with|from)\s+(?:my\s+)?(mtn|telecel|vodafone|voda|airteltigo|airtel\s*tigo|at|tigo|airtel|glo|sim\s*1|sim\s*one|first\s+sim|sim\s*2|sim\s*two|second\s+sim)\b',
+      caseSensitive: false,
+    ).firstMatch(low);
+    if (m == null) return '';
+    final raw = (m.group(1) ?? '').toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+    const map = {
+      'mtn': 'mtn',
+      'telecel': 'telecel',
+      'vodafone': 'telecel',
+      'voda': 'telecel',
+      'airteltigo': 'airteltigo',
+      'airtel tigo': 'airteltigo',
+      'at': 'airteltigo',
+      'tigo': 'airteltigo',
+      'airtel': 'airteltigo',
+      'glo': 'glo',
+      'sim 1': 'sim1',
+      'sim1': 'sim1',
+      'sim one': 'sim1',
+      'first sim': 'sim1',
+      'sim 2': 'sim2',
+      'sim2': 'sim2',
+      'sim two': 'sim2',
+      'second sim': 'sim2',
+    };
+    return map[raw] ?? raw;
+  }
+
+  /// Match a hands-free spoken choice ("1", "option 2", "first one on MTN", "yes", "Mummy Work", "cancel")
+  /// against pending contact suggestions so calling works 100% autonomously without touching the screen.
+  @visibleForTesting
+  static Map<String, dynamic>? matchVoiceSuggestionPick(
+    String raw,
+    List<Map<String, dynamic>> suggestions,
+  ) {
+    if (suggestions.isEmpty) return null;
+    final low = voiceCommandText(raw);
+    if (low.isEmpty) return null;
+
+    if (RegExp(r'^(?:no|nope|cancel|never\s*mind|forget\s+it|none)$').hasMatch(low)) {
+      return const {'_cancel': true};
+    }
+
+    final simOverride = _extractSpokenSim(low);
+    final strippedSim = low
+        .replaceAll(
+          RegExp(
+            r'\b(?:on|using|via|with|from)\s+(?:my\s+)?(?:mtn|telecel|vodafone|voda|airteltigo|airtel\s*tigo|at|tigo|airtel|glo|sim\s*1|sim\s*one|first\s+sim|sim\s*2|sim\s*two|second\s+sim)(?:\s+(?:sim|line|network|card))?\b',
+            caseSensitive: false,
+          ),
+          '',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    Map<String, dynamic>? pickIndex(int idx) {
+      if (idx < 0 || idx >= suggestions.length) return null;
+      final rawAct = suggestions[idx]['action'];
+      if (rawAct is! Map) return null;
+      final act = rawAct.map((k, v) => MapEntry(k.toString(), v));
+      if (simOverride.isNotEmpty) {
+        act['sim'] = simOverride;
+      }
+      return {
+        'name': (suggestions[idx]['name'] ?? '').toString(),
+        'spoken_name': (suggestions[idx]['spoken_name'] ?? suggestions[idx]['name'] ?? '').toString(),
+        'action': act,
+      };
+    }
+
+    if (suggestions.length == 1 &&
+        RegExp(r'^(?:yes|yeah|yep|yup|sure|ok|okay|go\s+ahead|do\s+it|call(?:\s+(?:her|him|them|it|now))?)$')
+            .hasMatch(strippedSim)) {
+      return pickIndex(0);
+    }
+
+    final ordPatterns = <int, RegExp>{
+      0: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:1|one|first)(?:\s+one)?$'),
+      1: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:2|two|second)(?:\s+one)?$'),
+      2: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:3|three|third)(?:\s+one)?$'),
+      3: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:4|four|fourth)(?:\s+one)?$'),
+    };
+    for (final entry in ordPatterns.entries) {
+      if (entry.value.hasMatch(strippedSim)) {
+        return pickIndex(entry.key);
+      }
+    }
+
+    final cleanedTarget = strippedSim
+        .replaceFirst(RegExp(r'^(?:call|dial|phone|ring|pick|choose|select|whatsapp)\s+'), '')
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleanedTarget.length >= 2) {
+      final targetWords = cleanedTarget.split(' ').where((w) => w.isNotEmpty).toList();
+      int bestIdx = -1;
+      int bestScore = 0;
+      for (var i = 0; i < suggestions.length; i++) {
+        final rawName = (suggestions[i]['spoken_name'] ?? suggestions[i]['name'] ?? '').toString();
+        final normName = rawName
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        if (normName.isEmpty) continue;
+        var score = 0;
+        if (normName == cleanedTarget) {
+          score = 100;
+        } else if (normName.contains(cleanedTarget) || cleanedTarget.contains(normName)) {
+          score = 80;
+        } else if (targetWords.isNotEmpty && targetWords.every((w) => normName.contains(w))) {
+          score = 70;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0 && bestScore >= 70) {
+        return pickIndex(bestIdx);
+      }
+    }
+    return null;
+  }
+
   /// Asks Jarvis and returns the answer it showed, or null if a previous question is still running.
   /// [speakReply]: null follows the Auto-Speak setting; voice questions pass true (voice in, voice
   /// out), and callers that speak the answer themselves (Jarvis mode, wake word) pass false.
@@ -508,6 +637,46 @@ class AppController extends ChangeNotifier {
     final trimmed = text.trim();
     if (trimmed.isEmpty || isChatThinking) return null;
     final speak = speakReply ?? ttsAutoSpeak;
+
+    final exp = _pendingSuggestionsExpiresAt;
+    if (_pendingDeviceSuggestions.isNotEmpty && exp != null && DateTime.now().isBefore(exp)) {
+      final picked = matchVoiceSuggestionPick(trimmed, _pendingDeviceSuggestions);
+      if (picked != null) {
+        _pendingDeviceSuggestions = const [];
+        _pendingSuggestionsExpiresAt = null;
+        chatTurns.add(ChatTurn(role: 'user', text: trimmed));
+        if (picked['_cancel'] == true) {
+          const msg = 'Cancelled.';
+          chatTurns.add(ChatTurn(role: 'assistant', text: msg, providerTag: 'jarvis_device · 0ms'));
+          notifyListeners();
+          if (speak) NativeBridge.speak(msg);
+          return msg;
+        }
+        final action = (picked['action'] as Map).map((k, v) => MapEntry(k.toString(), v));
+        final execRes = await NativeBridge.executeDeviceAction(action);
+        final ok = execRes['ok'] == true;
+        final statusMsg = (execRes['message'] ?? '').toString().trim();
+        final spokenMsg = (execRes['spoken'] ?? '').toString().trim();
+        final replyText = spokenMsg.isNotEmpty
+            ? spokenMsg
+            : (statusMsg.isNotEmpty ? statusMsg : 'Calling ${picked['spoken_name']}.');
+        chatTurns.add(
+          ChatTurn(
+            role: 'assistant',
+            text: replyText,
+            deviceAction: action,
+            providerTag: 'jarvis_device · 1ms',
+            actionExecuted: ok,
+            deviceActionStatus: statusMsg,
+          ),
+        );
+        notifyListeners();
+        if (speak) NativeBridge.speak(replyText);
+        return replyText;
+      }
+      _pendingDeviceSuggestions = const [];
+      _pendingSuggestionsExpiresAt = null;
+    }
 
     final historyPayload = chatTurns.map((t) => t.toHistoryJson()).toList();
     chatTurns.add(ChatTurn(role: 'user', text: trimmed));
@@ -547,6 +716,13 @@ class AppController extends ChangeNotifier {
         turn.actionExecuted = ok;
         turn.deviceActionStatus = statusMsg;
         turn.deviceSuggestions = suggestions;
+        if (suggestions.isNotEmpty) {
+          _pendingDeviceSuggestions = suggestions;
+          _pendingSuggestionsExpiresAt = DateTime.now().add(const Duration(seconds: 90));
+        } else {
+          _pendingDeviceSuggestions = const [];
+          _pendingSuggestionsExpiresAt = null;
+        }
         if (execRes['override_answer'] == true && statusMsg.isNotEmpty) {
           effectiveAnswer = statusMsg;
           turn = ChatTurn(
@@ -621,8 +797,12 @@ class AppController extends ChangeNotifier {
     final nextSug = _parseDeviceSuggestions(execRes['suggestions']);
     if (nextSug.isNotEmpty) {
       turn.deviceSuggestions = nextSug;
+      _pendingDeviceSuggestions = nextSug;
+      _pendingSuggestionsExpiresAt = DateTime.now().add(const Duration(seconds: 90));
     } else if (turn.actionExecuted) {
       turn.deviceSuggestions = const [];
+      _pendingDeviceSuggestions = const [];
+      _pendingSuggestionsExpiresAt = null;
     }
     notifyListeners();
     return turn.deviceActionStatus.isNotEmpty
@@ -1386,6 +1566,9 @@ class AppController extends ChangeNotifier {
       jarvisSubtitle = reply;
       notifyListeners();
       await NativeBridge.speakAndWait(reply);
+      if (_pendingDeviceSuggestions.isNotEmpty) {
+        _wakeFollowupUntil = DateTime.now().add(const Duration(seconds: 25));
+      }
     } catch (e) {
       wakeWordStatus = 'Error: $e';
       notifyListeners();

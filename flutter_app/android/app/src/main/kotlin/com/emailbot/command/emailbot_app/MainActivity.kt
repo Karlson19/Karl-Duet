@@ -26,7 +26,10 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import android.telephony.SubscriptionInfo
+import android.telephony.SubscriptionManager
 import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -790,11 +793,38 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         return prev[b.length]
     }
 
+    private fun stripEmojisForSpeech(raw: String): String {
+        val compat = Normalizer.normalize(raw, Normalizer.Form.NFKD)
+        val noMarks = compat.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        val clean = noMarks.replace(Regex("[^\\p{L}\\p{Nd}\\s.'-]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return clean.ifEmpty { raw }
+    }
+
+    private fun buildSpokenSuggestionsMessage(
+        query: String,
+        matches: List<ContactMatch>,
+        verb: String
+    ): String {
+        if (matches.size == 1) {
+            val cleanName = stripEmojisForSpeech(matches[0].name)
+            return "Did you mean $cleanName? Say yes to $verb, or say cancel."
+        }
+        val options = matches.mapIndexed { idx, m ->
+            "Option ${idx + 1}: ${stripEmojisForSpeech(m.name)}"
+        }.joinToString(". ")
+        val nums = (1..matches.size).joinToString(", ")
+        return "I found ${matches.size} contacts for $query. $options. Say $nums, or the name to $verb."
+    }
+
     private fun buildContactSuggestionsPayload(
         matches: List<ContactMatch>,
         actionType: String,
         direct: Boolean = true,
         speaker: Boolean = false,
+        sim: String = "",
+        defaultSim: String = "",
         whatsappText: String = ""
     ): List<Map<String, Any>> {
         return matches.take(4).map { m ->
@@ -811,15 +841,119 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     "number" to m.number,
                     "contact" to m.name,
                     "direct" to direct,
-                    "speaker" to speaker
+                    "speaker" to speaker,
+                    "sim" to sim,
+                    "default_sim" to defaultSim
                 )
             }
             mapOf(
                 "name" to m.name,
+                "spoken_name" to stripEmojisForSpeech(m.name),
                 "number" to m.number,
                 "action" to act
             )
         }
+    }
+
+    private data class SimResolution(
+        val handle: PhoneAccountHandle?,
+        val label: String,
+        val slotIndex: Int?,
+        val availableLabels: List<String> = emptyList()
+    )
+
+    private fun carrierMatchesHint(hint: String, candidateText: String): Boolean {
+        val h = hint.trim().lowercase(Locale.US)
+        val c = candidateText.trim().lowercase(Locale.US)
+        if (h.isEmpty() || c.isEmpty()) return false
+        return when (h) {
+            "mtn" -> c.contains("mtn") || c.contains("scancom")
+            "telecel", "vodafone", "voda" -> c.contains("telecel") || c.contains("vodafone") || c.contains("voda")
+            "airteltigo", "at", "tigo", "airtel" ->
+                c.contains("airteltigo") || c.contains("airtel") || c.contains("tigo") || Regex("\\bat\\b").containsMatchIn(c)
+            "glo" -> c.contains("glo")
+            else -> c.contains(h)
+        }
+    }
+
+    @Suppress("MissingPermission")
+    private fun resolveDualSimAccount(simHint: String): SimResolution {
+        val cleanHint = simHint.trim().lowercase(Locale.US)
+        if (cleanHint.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return SimResolution(null, "", null)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return SimResolution(null, "", null)
+        }
+        val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            ?: return SimResolution(null, "", null)
+        val handles = try {
+            tm.callCapablePhoneAccounts ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (handles.isEmpty()) return SimResolution(null, "", null)
+
+        val subs: List<SubscriptionInfo> = try {
+            val sm = getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+            sm?.activeSubscriptionInfoList ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val availableNames = mutableListOf<String>()
+        for (sub in subs) {
+            val lbl = (sub.displayName?.toString()?.takeIf { it.isNotBlank() }
+                ?: sub.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                ?: "SIM ${sub.simSlotIndex + 1}")
+            availableNames.add(lbl)
+        }
+
+        fun findHandleForSub(sub: SubscriptionInfo): PhoneAccountHandle? {
+            val subIdStr = sub.subscriptionId.toString()
+            val icc = sub.iccId ?: ""
+            return handles.firstOrNull { it.id == subIdStr }
+                ?: handles.firstOrNull { icc.isNotEmpty() && it.id.contains(icc, ignoreCase = true) }
+                ?: handles.firstOrNull { it.id.endsWith(subIdStr) }
+                ?: handles.getOrNull(sub.simSlotIndex)
+        }
+
+        // 1. Explicit slot selection ("sim1" / "sim2")
+        if (cleanHint == "sim1" || cleanHint == "sim2") {
+            val targetSlot = if (cleanHint == "sim1") 0 else 1
+            val sub = subs.firstOrNull { it.simSlotIndex == targetSlot }
+            val handle = if (sub != null) findHandleForSub(sub) else handles.getOrNull(targetSlot)
+            val label = sub?.displayName?.toString()?.takeIf { it.isNotBlank() }
+                ?: sub?.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                ?: "SIM ${targetSlot + 1}"
+            return SimResolution(handle, label, targetSlot, availableNames)
+        }
+
+        // 2. Match against SubscriptionInfo displayName / carrierName
+        for (sub in subs) {
+            val combined = "${sub.displayName ?: ""} ${sub.carrierName ?: ""}"
+            if (carrierMatchesHint(cleanHint, combined)) {
+                val handle = findHandleForSub(sub)
+                val label = sub.displayName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: sub.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: cleanHint.uppercase(Locale.US)
+                return SimResolution(handle, label, sub.simSlotIndex, availableNames)
+            }
+        }
+
+        // 3. Fallback: match directly against Telecom PhoneAccount labels
+        for ((idx, handle) in handles.withIndex()) {
+            val acct = try { tm.getPhoneAccount(handle) } catch (_: Exception) { null }
+            val combined = "${acct?.label ?: ""} ${acct?.shortDescription ?: ""}"
+            if (carrierMatchesHint(cleanHint, combined)) {
+                val label = acct?.label?.toString()?.takeIf { it.isNotBlank() } ?: cleanHint.uppercase(Locale.US)
+                return SimResolution(handle, label, idx, availableNames)
+            }
+        }
+
+        return SimResolution(null, "", null, availableNames)
     }
 
     private fun lookupPhoneContacts(queries: List<String>): List<ContactMatch> {
@@ -995,7 +1129,6 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     resolvedName = matches[0].name
                     phone = matches[0].number
                 } else if (matches.isNotEmpty()) {
-                    val names = matches.joinToString(", ") { it.name }
                     return mapOf(
                         "ok" to false,
                         "override_answer" to true,
@@ -1004,7 +1137,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                             actionType = "whatsapp_draft",
                             whatsappText = text
                         ),
-                        "message" to "Closest contacts for $contact: $names. Tap one below to open WhatsApp."
+                        "message" to buildSpokenSuggestionsMessage(contact, matches, "open WhatsApp")
                     )
                 } else if (fallbackNum.isNotEmpty()) {
                     phone = fallbackNum
@@ -1037,11 +1170,14 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         )
     }
 
+    @Suppress("MissingPermission")
     private fun placePhoneCall(
         number: String,
         displayName: String?,
         direct: Boolean,
         speaker: Boolean,
+        simHint: String,
+        defaultSimHint: String,
         allowPermissionPrompt: Boolean,
         originalAction: Map<String, Any?>
     ): Map<String, Any> {
@@ -1050,47 +1186,107 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             return mapOf("ok" to false, "override_answer" to true, "message" to "Invalid phone number.")
         }
         val label = if (!displayName.isNullOrBlank()) displayName else clean
+        val spokenLabel = if (!displayName.isNullOrBlank()) stripEmojisForSpeech(displayName) else clean
+        val effectiveSim = simHint.ifBlank { defaultSimHint }
 
         if (direct) {
             val hasCallPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) ==
                 PackageManager.PERMISSION_GRANTED
-            if (hasCallPerm) {
-                return try {
-                    val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$clean")).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        if (speaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val hasPhoneState = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+                PackageManager.PERMISSION_GRANTED
+            val needPhoneStateForSim = effectiveSim.isNotEmpty() && !hasPhoneState
+
+            if (!hasCallPerm || needPhoneStateForSim) {
+                if (allowPermissionPrompt) {
+                    pendingDeviceAction = HashMap(originalAction).apply {
+                        put("number", clean)
+                        if (!displayName.isNullOrBlank()) put("contact", displayName)
+                    }
+                    val perms = mutableListOf<String>()
+                    if (!hasCallPerm) perms.add(Manifest.permission.CALL_PHONE)
+                    if (!hasPhoneState) perms.add(Manifest.permission.READ_PHONE_STATE)
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                        != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        perms.add(Manifest.permission.READ_CONTACTS)
+                    }
+                    ActivityCompat.requestPermissions(this, perms.toTypedArray(), callPermReqCode)
+                    return mapOf(
+                        "ok" to true,
+                        "override_answer" to true,
+                        "message" to "Tap Allow on the Phone permission prompt and I will call $spokenLabel immediately."
+                    )
+                }
+                if (!hasCallPerm) {
+                    return openDialerFallback(clean, label)
+                }
+            }
+
+            // Resolve Dual-SIM PhoneAccountHandle when MTN / Telecel / AT / SIM 1 / SIM 2 was requested
+            var simRes = SimResolution(null, "", null)
+            if (effectiveSim.isNotEmpty() && hasPhoneState) {
+                simRes = resolveDualSimAccount(effectiveSim)
+                if (simHint.isNotEmpty() && simRes.handle == null && simRes.availableLabels.isNotEmpty()) {
+                    val avail = simRes.availableLabels.joinToString(", ")
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "I couldn't find ${simHint.uppercase(Locale.US)} among your active SIMs ($avail). Say which SIM to use."
+                    )
+                }
+            }
+
+            val simNote = if (simRes.label.isNotBlank()) " on ${simRes.label}" else ""
+
+            // Prefer official TelecomManager.placeCall on API 23+ (bypasses Samsung Dual-SIM chooser when handle is set!)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                    if (tm != null) {
+                        val extras = Bundle().apply {
+                            if (simRes.handle != null) {
+                                putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, simRes.handle)
+                            }
+                            if (speaker) {
+                                putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+                            }
+                        }
+                        tm.placeCall(Uri.fromParts("tel", clean, null), extras)
+                        return mapOf(
+                            "ok" to true,
+                            "message" to "Calling $label ($clean)$simNote.",
+                            "spoken" to "Calling $spokenLabel$simNote."
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            return try {
+                val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$clean")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        if (simRes.handle != null) {
+                            putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, simRes.handle)
+                        }
+                        if (speaker) {
                             putExtra(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
                         }
                     }
-                    startActivity(callIntent)
-                    mapOf(
-                        "ok" to true,
-                        "message" to "Calling $label ($clean).",
-                        "spoken" to "Calling $label."
-                    )
-                } catch (_: Exception) {
-                    openDialerFallback(clean, label)
+                    if (simRes.slotIndex != null) {
+                        putExtra("com.android.phone.extra.slot", simRes.slotIndex)
+                        putExtra("simSlot", simRes.slotIndex)
+                    }
                 }
-            } else if (allowPermissionPrompt) {
-                pendingDeviceAction = HashMap(originalAction).apply {
-                    put("number", clean)
-                    if (!displayName.isNullOrBlank()) put("contact", displayName)
-                }
-                val perms = mutableListOf(Manifest.permission.CALL_PHONE)
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-                    != PackageManager.PERMISSION_GRANTED
-                ) {
-                    perms.add(Manifest.permission.READ_CONTACTS)
-                }
-                ActivityCompat.requestPermissions(this, perms.toTypedArray(), callPermReqCode)
-                return mapOf(
+                startActivity(callIntent)
+                mapOf(
                     "ok" to true,
-                    "override_answer" to true,
-                    "message" to "Tap Allow on the Phone permission prompt and I will call $label immediately."
+                    "message" to "Calling $label ($clean)$simNote.",
+                    "spoken" to "Calling $spokenLabel$simNote."
                 )
+            } catch (_: Exception) {
+                openDialerFallback(clean, label)
             }
-            // User declined direct CALL_PHONE -> fall back cleanly to pre-filled dialer
-            return openDialerFallback(clean, label)
         }
         return openDialerFallback(clean, label)
     }
@@ -1113,9 +1309,20 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         val fallbackNum = (action["fallback_number"] ?: "").toString().trim()
         val direct = action["direct"] != false
         val speaker = action["speaker"] == true
+        val simHint = (action["sim"] ?: "").toString().trim().lowercase(Locale.US)
+        val defaultSimHint = (action["default_sim"] ?: "").toString().trim().lowercase(Locale.US)
 
         if (explicitNum.isNotEmpty()) {
-            return placePhoneCall(explicitNum, contact.ifEmpty { null }, direct, speaker, allowPermissionPrompt, action)
+            return placePhoneCall(
+                explicitNum,
+                contact.ifEmpty { null },
+                direct,
+                speaker,
+                simHint,
+                defaultSimHint,
+                allowPermissionPrompt,
+                action
+            )
         }
 
         if (contact.isEmpty()) {
@@ -1126,7 +1333,16 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             PackageManager.PERMISSION_GRANTED
         if (!hasContactsPerm) {
             if (fallbackNum.isNotEmpty()) {
-                return placePhoneCall(fallbackNum, contact, direct, speaker, allowPermissionPrompt, action)
+                return placePhoneCall(
+                    fallbackNum,
+                    contact,
+                    direct,
+                    speaker,
+                    simHint,
+                    defaultSimHint,
+                    allowPermissionPrompt,
+                    action
+                )
             }
             if (allowPermissionPrompt) {
                 pendingDeviceAction = action
@@ -1135,6 +1351,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     != PackageManager.PERMISSION_GRANTED
                 ) {
                     perms.add(Manifest.permission.CALL_PHONE)
+                }
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    perms.add(Manifest.permission.READ_PHONE_STATE)
                 }
                 ActivityCompat.requestPermissions(this, perms.toTypedArray(), callPermReqCode)
                 return mapOf(
@@ -1157,11 +1378,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                 matches[0].name,
                 direct,
                 speaker,
+                simHint,
+                defaultSimHint,
                 allowPermissionPrompt,
                 action
             )
             matches.isNotEmpty() -> {
-                val names = matches.joinToString(", ") { it.name }
                 mapOf(
                     "ok" to false,
                     "override_answer" to true,
@@ -1169,9 +1391,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         matches,
                         actionType = "call_dial",
                         direct = direct,
-                        speaker = speaker
+                        speaker = speaker,
+                        sim = simHint,
+                        defaultSim = defaultSimHint
                     ),
-                    "message" to "Closest contacts for $contact: $names. Tap one below or say the full name to call."
+                    "message" to buildSpokenSuggestionsMessage(contact, matches, "call")
                 )
             }
             fallbackNum.isNotEmpty() -> placePhoneCall(
@@ -1179,6 +1403,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                 contact,
                 direct,
                 speaker,
+                simHint,
+                defaultSimHint,
                 allowPermissionPrompt,
                 action
             )

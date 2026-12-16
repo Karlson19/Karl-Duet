@@ -301,4 +301,75 @@ void main() {
     expect(c.chatTurns.last.actionExecuted, isTrue);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  test('hands-free voice pick selects option 2 on MTN without touching the screen', () async {
+    final executed = <Map<String, dynamic>>[];
+    NativeBridge.debugDeviceActionHandler = (action) async {
+      executed.add(action);
+      if ((action['number'] ?? '').toString().isEmpty) {
+        return {
+          'ok': false,
+          'override_answer': true,
+          'message':
+              'I found 2 contacts for mummy. Option 1: Mummy. Option 2: Mummy Work. Say 1, 2, or the name to call.',
+          'suggestions': [
+            {
+              'name': 'Mummy ❤️',
+              'spoken_name': 'Mummy',
+              'number': '+233551234567',
+              'action': {
+                'type': 'call_dial',
+                'number': '+233551234567',
+                'contact': 'Mummy ❤️',
+                'direct': true,
+                'speaker': false,
+                'sim': '',
+              },
+            },
+            {
+              'name': 'Mummy Work',
+              'spoken_name': 'Mummy Work',
+              'number': '+233249998888',
+              'action': {
+                'type': 'call_dial',
+                'number': '+233249998888',
+                'contact': 'Mummy Work',
+                'direct': true,
+                'speaker': false,
+                'sim': '',
+              },
+            },
+          ],
+        };
+      }
+      return {
+        'ok': true,
+        'message': 'Calling ${action['contact']} (${action['number']}) on MTN.',
+        'spoken': 'Calling Mummy Work on MTN.',
+      };
+    };
+
+    nextChatResponse = {
+      'answer': 'Placing a call to mummy.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Call mummy',
+      'highlights': ['Call mummy'],
+      'device_action': {'type': 'call_dial', 'contact': 'mummy', 'number': '', 'direct': true},
+      'provider': 'jarvis_device',
+      'latency_ms': 1,
+    };
+
+    final c = makeController();
+    final promptAns = await c.sendChatMessage('Call mummy', speakReply: true);
+    expect(promptAns, contains('Option 1: Mummy'));
+    expect(promptAns, contains('Option 2: Mummy Work'));
+
+    // Now speak "Option 2 on MTN" hands-free -> resolves locally with 0 server round-trips!
+    final pickAns = await c.sendChatMessage('Option 2 on MTN', speakReply: true);
+    expect(pickAns, 'Calling Mummy Work on MTN.');
+    expect(executed, hasLength(2));
+    expect(executed.last['number'], '+233249998888');
+    expect(executed.last['sim'], 'mtn');
+    expect(c.chatTurns.last.actionExecuted, isTrue);
+  });
 }
