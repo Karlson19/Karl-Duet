@@ -99,6 +99,7 @@ async def build_morning_brief(
     *,
     lookback_hours: int | None = None,
     now: datetime | None = None,
+    agenda: list[str] | None = None,
 ) -> MorningBriefData:
     """Aggregate overnight NOC alerts, VIP acks, open follow-ups, and pending drafts."""
     ts = now or utc_now()
@@ -162,6 +163,11 @@ async def build_morning_brief(
         f"☀️ <b>NOC Morning Brief</b> ({local_dt.strftime('%a %d %b, %H:%M')} · last {hours}h)",
         f"Processed: <b>{len(rows)}</b> emails ({fyi_count} routine FYI filtered)",
     ]
+    today = [a.removeprefix("Today ") for a in (agenda or []) if a.startswith("Today ")]
+    if today:
+        lines.append("\n📅 <b>Today's Calendar:</b>")
+        for a in today[:8]:
+            lines.append(f"  • {_esc(a)}")
 
     if fu_dicts:
         lines.append("\n⏰ <b>Awaiting Your Real Follow-Up:</b>")

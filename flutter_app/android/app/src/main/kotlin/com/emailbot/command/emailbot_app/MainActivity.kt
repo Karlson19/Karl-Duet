@@ -128,6 +128,24 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     result.success(null)
                 }
 
+                "openUrl" -> {
+                    // Only web links: used to open Google's sign-in page in the real browser
+                    val url = call.argument<String>("url") ?: ""
+                    if (!url.startsWith("https://")) {
+                        result.success(false)
+                    } else {
+                        try {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            result.success(true)
+                        } catch (e: android.content.ActivityNotFoundException) {
+                            result.success(false)
+                        }
+                    }
+                }
+
                 "shareImage" -> {
                     val bytes = call.argument<ByteArray>("bytes")
                     val filename = call.argument<String>("filename") ?: "karl_duet_card.png"
@@ -213,6 +231,10 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         .apply()
                     KarlDuetWidgetProvider.updateAllWidgets(this)
                     result.success(null)
+                }
+
+                "getMicLevel" -> {
+                    result.success(micLevelInternal())
                 }
 
                 else -> result.notImplemented()
@@ -324,6 +346,22 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             }
             file?.delete()
             null
+        }
+    }
+
+    /** Loudness of the running voice recording, 0..1 on a dB scale (for the Jarvis orb). */
+    private fun micLevelInternal(): Double {
+        val rec = recorder ?: return 0.0
+        return try {
+            val amp = rec.maxAmplitude.toDouble()
+            if (amp <= 0.0) {
+                0.0
+            } else {
+                val db = 20.0 * Math.log10(amp / 32767.0)
+                ((db + 46.0) / 46.0).coerceIn(0.0, 1.0)
+            }
+        } catch (_: Exception) {
+            0.0
         }
     }
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,7 +44,8 @@ class Settings(BaseSettings):
     label_ai_drafted: str = ""
 
     # Free LLM routing
-    llm_provider_order: str = "groq,openrouter,ollama"
+    # Priority only: every provider with a key is used; ones not listed are appended in default order
+    llm_provider_order: str = "groq,cerebras,gemini,mistral,sambanova,nvidia,github,openrouter,cloudflare,anthropic,ollama"
     llm_privacy_mode: Literal["strict", "balanced", "loose"] = "strict"
     llm_timeout_seconds: int = Field(default=45, ge=5, le=300)
 
@@ -62,7 +63,25 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen2.5:7b"
 
     gemini_api_key: str = ""
-    gemini_models: str = "gemini-2.5-flash,gemini-2.5-flash-lite"
+    gemini_models: str = "gemini-3.5-flash-lite,gemini-2.5-flash"
+
+    # More OpenAI-compatible providers (see emailbot/llm/providers.py). Key = joins the chain.
+    # <NAME>_MODELS pins models; empty = best available, discovered from the provider's /models.
+    cerebras_api_key: str = ""
+    cerebras_models: str = ""
+    mistral_api_key: str = ""
+    mistral_models: str = ""
+    sambanova_api_key: str = ""
+    sambanova_models: str = ""
+    nvidia_api_key: str = ""
+    nvidia_models: str = ""
+    github_models_token: str = ""
+    github_models: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_account_id: str = ""
+    cloudflare_models: str = ""
+    anthropic_api_key: str = ""
+    anthropic_models: str = ""
 
     # VIP Auto-Ack & safety guardrails
     vip_auto_ack_enabled: bool = False
@@ -131,8 +150,58 @@ class Settings(BaseSettings):
                 items.append(local)
         return items
 
+    # KEY=key1,key2,... pools several accounts' free quota. The field keeps the first key, so
+    # single-key users of the field (vision, prompt guard, catalog) are unaffected.
+    _extra_keys: dict[str, list[str]] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _split_key_pools(self) -> Settings:
+        from emailbot.llm.providers import KEY_FIELDS
+
+        for provider, field_name in KEY_FIELDS.items():
+            raw = str(getattr(self, field_name, "") or "")
+            if "," not in raw:
+                continue
+            keys = list(dict.fromkeys(k.strip() for k in raw.split(",") if k.strip()))
+            setattr(self, field_name, keys[0] if keys else "")
+            self._extra_keys[provider] = keys[1:]
+        return self
+
+    def api_keys(self, provider: str) -> list[str]:
+        """All keys for a provider, primary first (empty when the provider has none)."""
+        from emailbot.llm.providers import KEY_FIELDS
+
+        field_name = KEY_FIELDS.get(provider)
+        primary = str(getattr(self, field_name, "") or "").strip() if field_name else ""
+        return [primary, *self._extra_keys.get(provider, [])] if primary else []
+
     def provider_order_list(self) -> list[str]:
-        return [p.strip().lower() for p in self.llm_provider_order.split(",") if p.strip()]
+        from emailbot.llm.providers import DEFAULT_PROVIDER_PRIORITY, FREE_TIER_MAY_TRAIN
+
+        order = [p.strip().lower() for p in self.llm_provider_order.split(",") if p.strip()]
+        # A key in .env is enough: providers missing from LLM_PROVIDER_ORDER are still used, last.
+        # Exception: in strict privacy mode, free tiers that may train on prompts (work email!)
+        # are used only when the user lists them explicitly.
+        for name in DEFAULT_PROVIDER_PRIORITY:
+            if name in order or not self.provider_configured(name):
+                continue
+            if self.llm_privacy_mode == "strict" and name in FREE_TIER_MAY_TRAIN:
+                continue
+            order.append(name)
+        return order
+
+    def provider_configured(self, name: str) -> bool:
+        from emailbot.llm.providers import PRESETS, preset_api_key
+
+        builtin = {
+            "groq": self.groq_api_key,
+            "gemini": self.gemini_api_key,
+            "openrouter": self.openrouter_api_key,
+            "ollama": self.ollama_base_url,
+        }
+        if name in builtin:
+            return bool(str(builtin[name]).strip())
+        return name in PRESETS and bool(preset_api_key(self, name))
 
     def groq_model_list(self) -> list[str]:
         return [m.strip() for m in self.groq_models.split(",") if m.strip()]

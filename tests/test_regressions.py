@@ -34,7 +34,7 @@ from tests.test_pipeline import (
     _mock_llm_factory,
 )
 
-BOSS = "boss@company.example.com"
+BOSS = "boss@nalosolutions.com"
 
 
 class SlowMail(FakeMailProvider):
@@ -172,7 +172,7 @@ async def test_same_email_processed_concurrently_is_handled_once(db: Database) -
     p, approvals = _pipeline(db, mail, llm=FreeLLMRouter(settings, db, client_factory=factory), rules=rules)
     msg = EmailMessage(id="m2", thread_id="t2", rfc_message_id="<c@d>", from_email=BOSS,
                        from_raw=f"Boss <{BOSS}>", to_emails=[settings.user_email],
-                       subject="Daily report", body_text="Alex please check the counts.")
+                       subject="Daily report", body_text="Karl please check the counts.")
 
     outcomes = await asyncio.gather(p.process_message(msg), p.process_message(msg))
 
@@ -212,11 +212,11 @@ async def test_direct_reply_goes_to_full_sender_address(db: Database) -> None:
     mail = FakeMailProvider()
     p, _ = _pipeline(db, mail)
     mail.messages_by_id["m9"] = EmailMessage(
-        id="m9", thread_id="t9", from_email="teammate@company.example.com", subject="Counts low",
+        id="m9", thread_id="t9", from_email="lead@company.example.com", subject="Counts low",
     )
     res = await p.send_or_draft_direct_reply("m9", body_text="Checking now.", mode="draft")
-    assert res["to"] == "teammate@company.example.com"
-    assert next(iter(mail.drafts.values()))["to"] == "teammate@company.example.com"
+    assert res["to"] == "lead@company.example.com"
+    assert next(iter(mail.drafts.values()))["to"] == "lead@company.example.com"
 
 
 async def test_gmail_forward_builds_valid_message(tmp_path: Path) -> None:

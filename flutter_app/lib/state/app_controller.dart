@@ -660,6 +660,76 @@ class AppController extends ChangeNotifier {
 
   Future<void> stopSpeaking() => NativeBridge.stopSpeaking();
 
+  // --- Jarvis voice overlay: captions, hold-to-talk, interrupt ---
+
+  /// What Jarvis last heard you say (shown as a live caption).
+  String jarvisHeard = '';
+
+  /// What Jarvis is saying, or last said (shown as a live caption).
+  String jarvisReply = '';
+
+  bool _jarvisSkipBriefing = false;
+  bool _jarvisHolding = false;
+  bool _jarvisEndTurn = false;
+  Future<void>? _jarvisLoop;
+
+  /// True while the user presses and holds the orb to keep talking.
+  bool get jarvisHolding => _jarvisHolding;
+
+  /// True while a Jarvis session is still winding down after it was stopped.
+  bool get jarvisBusy => _jarvisLoop != null;
+
+  /// Opens a Jarvis voice session. With [briefing], Jarvis speaks the live
+  /// morning brief first; otherwise it goes straight to listening.
+  Future<void> startJarvisSession({bool briefing = true}) async {
+    if (jarvisActive || _jarvisLoop != null) return;
+    jarvisHeard = '';
+    jarvisReply = '';
+    _jarvisEndTurn = false;
+    _jarvisSkipBriefing = !briefing;
+    final loop = startJarvisMorningMode();
+    _jarvisSkipBriefing = false;
+    _jarvisLoop = loop;
+    try {
+      await loop;
+    } finally {
+      _jarvisLoop = null;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Press-and-hold started: keep listening past the usual window until
+  /// release. Pressing while Jarvis speaks interrupts it.
+  void beginJarvisHold() {
+    _jarvisHolding = true;
+    if (jarvisActive && jarvisPhase == 'speaking') {
+      NativeBridge.stopSpeaking();
+    }
+    notifyListeners();
+  }
+
+  /// Press released. With [submit], the current listening turn ends now and
+  /// what was said goes to Jarvis.
+  void endJarvisHold({required bool submit}) {
+    _jarvisHolding = false;
+    if (submit) _jarvisEndTurn = true;
+    notifyListeners();
+  }
+
+  /// Ends the current listening turn early ("I'm done talking").
+  void finishJarvisTurn() {
+    _jarvisEndTurn = true;
+  }
+
+  /// Cuts Jarvis off mid-sentence; the session moves on to listening.
+  Future<void> interruptJarvis() => NativeBridge.stopSpeaking();
+
+  Future<void> _jarvisSay(String text) {
+    jarvisReply = text;
+    notifyListeners();
+    return NativeBridge.speakAndWait(text);
+  }
+
   Future<void> speakMorningBriefing() async {
     final b = brief;
     final st = status;
@@ -877,11 +947,12 @@ class AppController extends ChangeNotifier {
     if (wakeWordEnabled) await NativeBridge.pauseWakeWord(true);
 
     try {
-      await NativeBridge.speakAndWait(buildSpokenBriefingScript());
+      await _jarvisSay(_jarvisSkipBriefing ? '' : buildSpokenBriefingScript());
 
       var emptyTurns = 0;
       while (jarvisActive && !_disposed) {
         jarvisPhase = 'listening';
+        _jarvisEndTurn = false;
         jarvisSubtitle = 'Listening… speak naturally (say "stop" to finish)';
         notifyListeners();
 
@@ -892,7 +963,12 @@ class AppController extends ChangeNotifier {
         }
 
         // Capture a 5.5-second hands-free voice turn (cancellable cleanly if user taps Stop)
-        for (var tick = 0; tick < 22 && jarvisActive && isRecordingVoice; tick++) {
+        for (var tick = 0;
+            (tick < 22 || (_jarvisHolding && tick < 240)) &&
+                !_jarvisEndTurn &&
+                jarvisActive &&
+                isRecordingVoice;
+            tick++) {
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
         if (!jarvisActive) {
@@ -910,6 +986,7 @@ class AppController extends ChangeNotifier {
 
         if (spoken.isEmpty) {
           emptyTurns++;
+          jarvisHeard = '';
           if (emptyTurns >= 2) {
             jarvisSubtitle = 'Standing by — Jarvis Mode ended.';
             break;
@@ -917,18 +994,20 @@ class AppController extends ChangeNotifier {
           jarvisPhase = 'speaking';
           jarvisSubtitle = 'Didn\'t catch that — try again or say stop.';
           notifyListeners();
-          await NativeBridge.speakAndWait('I did not catch that. What would you like me to do?');
+          await _jarvisSay('I did not catch that. What would you like me to do?');
           continue;
         }
         emptyTurns = 0;
         final low = voiceCommandText(spoken);
         jarvisSubtitle = 'Heard: "$spoken"';
+        jarvisHeard = spoken;
+        jarvisReply = '';
         notifyListeners();
 
         if (jarvisExitCommand.hasMatch(low)) {
           jarvisPhase = 'speaking';
           notifyListeners();
-          await NativeBridge.speakAndWait('Standing by. Have a smooth shift.');
+          await _jarvisSay('Standing by. Have a smooth shift.');
           break;
         }
 
@@ -955,7 +1034,7 @@ class AppController extends ChangeNotifier {
         jarvisPhase = 'speaking';
         jarvisSubtitle = replyToSpeak;
         notifyListeners();
-        await NativeBridge.speakAndWait(replyToSpeak);
+        await _jarvisSay(replyToSpeak);
       }
     } catch (e) {
       jarvisSubtitle = 'Jarvis error: $e';

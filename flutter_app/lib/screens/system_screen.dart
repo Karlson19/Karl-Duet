@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../state/app_controller.dart';
 import '../theme/ops_theme.dart';
+import '../widgets/connections_card.dart';
 import '../widgets/ops_widgets.dart';
 
 class SystemScreen extends StatefulWidget {
@@ -170,6 +171,9 @@ class _SystemScreenState extends State<SystemScreen> {
               ),
             ),
           ),
+          const SizedBox(height: 16),
+
+          ConnectionsCard(api: widget.controller.api),
           const SizedBox(height: 16),
 
           // Push Notifications & Live Testing Card
@@ -512,52 +516,43 @@ class _SystemScreenState extends State<SystemScreen> {
                   if (llm == null)
                     const Text('Connect to inspect active LLM targets and cooldowns.')
                   else ...[
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final p in llm.providerOrder)
-                          SignalBadge(
-                            label: '$p (${llm.todayProviderCalls[p] ?? 0} today)',
-                            color: p == 'groq'
-                                ? OpsColors.vip
-                                : p == 'openrouter'
-                                    ? OpsColors.human
-                                    : OpsColors.healthy,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    for (var i = 0; i < llm.targets.length; i++) ...[
-                      Builder(
-                        builder: (_) {
-                          final t = llm.targets[i];
-                          final cd = llm.activeCooldowns
-                              .where((c) => c.providerModel == t.key)
-                              .firstOrNull;
+                    for (final p in llm.providerOrder)
+                      if (llm.targets.any((t) => t.provider == p))
+                        Builder(builder: (_) {
+                          final ts = llm.targets.where((t) => t.provider == p).toList();
+                          final cooling = llm.activeCooldowns.map((c) => c.providerModel).toSet();
+                          final ready = ts.where((t) => !cooling.contains(t.targetKey)).length;
+                          final keys = ts.map((t) => t.account).toSet().length;
+                          final models = ts.map((t) => t.model).toSet().length;
+                          final calls = llm.todayProviderCalls[p] ?? 0;
                           return Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
+                            padding: const EdgeInsets.symmetric(vertical: 6),
                             child: Row(
                               children: [
-                                Text('${i + 1}. ',
-                                    style: const TextStyle(fontWeight: FontWeight.w700)),
                                 Expanded(
-                                  child: Text(
-                                    '${t.provider} / ${t.model}',
-                                    style: theme.textTheme.bodySmall,
-                                    overflow: TextOverflow.ellipsis,
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(p, style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
+                                      Text(
+                                        '$keys key${keys == 1 ? '' : 's'} · $models model${models == 1 ? '' : 's'} · $calls call${calls == 1 ? '' : 's'} today',
+                                        style: theme.textTheme.bodySmall,
+                                      ),
+                                    ],
                                   ),
                                 ),
                                 SignalBadge(
-                                  label: cd == null ? 'READY' : 'COOLDOWN',
-                                  color: cd == null ? OpsColors.healthy : OpsColors.watch,
+                                  label: ready == ts.length ? 'READY' : '$ready/${ts.length} READY',
+                                  color: ready == 0
+                                      ? OpsColors.actNow
+                                      : ready == ts.length
+                                          ? OpsColors.healthy
+                                          : OpsColors.watch,
                                 ),
                               ],
                             ),
                           );
-                        },
-                      ),
-                    ],
+                        }),
                   ],
                 ],
               ),

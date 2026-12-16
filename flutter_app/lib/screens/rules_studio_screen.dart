@@ -453,10 +453,27 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
     final theme = Theme.of(context);
     final rules = widget.controller.rulesJson;
     if (rules == null) {
-      return const EmptyOpsState(
-        icon: Icons.rule_folder_outlined,
-        title: 'Rules not loaded',
-        subtitle: 'Connect to your Karl Duet backend to view and hot-reload rules.yaml.',
+      final c = widget.controller;
+      if (c.isLoading) {
+        return Center(
+          child: Semantics(
+            label: 'Loading rules',
+            child: const SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 2.4)),
+          ),
+        );
+      }
+      final failed = c.errorMessage != null && c.errorMessage!.trim().isNotEmpty;
+      return EmptyOpsState(
+        icon: failed ? Icons.cloud_off_rounded : Icons.rule_folder_outlined,
+        title: failed ? 'Can’t load your rules' : 'Rules not loaded yet',
+        subtitle: failed
+            ? 'Your Karl Duet server didn’t answer. Check it’s running, then try again.'
+            : 'Load rules.yaml from your Karl Duet server to view and hot-reload it here.',
+        action: FilledButton.icon(
+          onPressed: () => c.refreshAll(),
+          icon: const Icon(Icons.refresh_rounded, size: 18),
+          label: Text(failed ? 'Try again' : 'Load rules'),
+        ),
       );
     }
 
@@ -497,20 +514,23 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    FilledButton.icon(
-                      onPressed: _proposing ? null : _compileAndSimulate,
-                      icon: _proposing
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 1.8),
-                            )
-                          : const Icon(Icons.science_outlined, size: 16),
-                      label: const Text('Compile & Dry-Run (100 emails)'),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _proposing ? null : _compileAndSimulate,
+                    icon: _proposing
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 1.8),
+                          )
+                        : const Icon(Icons.science_outlined, size: 16),
+                    label: const Text(
+                      'Compile & Dry-Run (100 emails)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                  ],
+                  ),
                 ),
                 if (_preview != null) ...[
                   const SizedBox(height: 14),
@@ -548,14 +568,15 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                       ),
                   ],
                   const SizedBox(height: 10),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
                       FilledButton.icon(
                         onPressed: _saving ? null : _applyPreview,
                         icon: const Icon(Icons.check_rounded, size: 16),
                         label: const Text('Apply & Hot-Reload'),
                       ),
-                      const SizedBox(width: 8),
                       TextButton(
                         onPressed: () => setState(() => _preview = null),
                         child: const Text('Discard'),
@@ -573,10 +594,12 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
             children: [
               const Icon(Icons.star_rounded, color: OpsColors.vip, size: 20),
               const SizedBox(width: 8),
-              Text('VIP / Boss Senders (${vips.length})',
-                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
-              const Spacer(),
-              FilledButton.tonalIcon(
+              Expanded(
+                child: Text('VIP / Boss Senders (${vips.length})',
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+              ),
+              const SizedBox(width: 8),
+              TextButton.icon(
                 onPressed: () => _editVipDialog(),
                 icon: const Icon(Icons.add_rounded, size: 18),
                 label: const Text('Add VIP'),
@@ -590,8 +613,12 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                 contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                 title: Row(
                   children: [
-                    Text((vips[i]['name'] ?? 'VIP').toString(),
-                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    Flexible(
+                      child: Text((vips[i]['name'] ?? 'VIP').toString(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700)),
+                    ),
                     const SizedBox(width: 8),
                     SignalBadge(
                       label: (vips[i]['mode'] ?? 'auto_ack').toString().toUpperCase(),
@@ -616,7 +643,7 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                     ],
                   ),
                 ),
-                trailing: const Icon(Icons.edit_outlined),
+                trailing: const Icon(Icons.edit_outlined, semanticLabel: 'Edit VIP'),
                 onTap: () => _editVipDialog(existing: vips[i], index: i),
               ),
             ),
@@ -629,10 +656,12 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
             children: [
               const Icon(Icons.psychology_outlined, color: OpsColors.human, size: 20),
               const SizedBox(width: 8),
-              Text('Plain-English Human Rules (${humanRules.length})',
-                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
-              const Spacer(),
-              OutlinedButton.icon(
+              Expanded(
+                child: Text('Plain-English Human Rules (${humanRules.length})',
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+              ),
+              const SizedBox(width: 8),
+              TextButton.icon(
                 onPressed: _addHumanRuleDialog,
                 icon: const Icon(Icons.add_rounded, size: 18),
                 label: const Text('Add Rule'),
@@ -649,9 +678,13 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                   children: [
                     Row(
                       children: [
-                        Text((hr['name'] ?? '').toString(),
-                            style: const TextStyle(fontWeight: FontWeight.w700)),
-                        const Spacer(),
+                        Expanded(
+                          child: Text((hr['name'] ?? '').toString(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w700)),
+                        ),
+                        const SizedBox(width: 8),
                         SignalBadge(
                           label: (hr['action'] ?? 'ask').toString().toUpperCase(),
                           color: OpsColors.human,
@@ -673,8 +706,10 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
             children: [
               const Icon(Icons.shield_outlined, color: OpsColors.healthy, size: 20),
               const SizedBox(width: 8),
-              Text('Zero-Token NOC Rules (${nocRules.length})',
-                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+              Expanded(
+                child: Text('Zero-Token NOC Rules (${nocRules.length})',
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+              ),
             ],
           ),
           const SizedBox(height: 4),
@@ -697,6 +732,7 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 trailing: PopupMenuButton<String>(
+                  tooltip: 'Change tier',
                   initialValue: (nocRules[i]['tier'] ?? 'fyi').toString(),
                   onSelected: (tier) => _updateNocRuleTier(i, tier),
                   itemBuilder: (_) => const [
@@ -740,10 +776,12 @@ class _RulesStudioScreenState extends State<RulesStudioScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     IconButton(
+                      tooltip: 'Edit team',
                       icon: const Icon(Icons.edit_outlined, size: 18),
                       onPressed: () => _editEscalationDialog(existing: route),
                     ),
                     IconButton(
+                      tooltip: 'Delete team',
                       icon: const Icon(Icons.delete_outline_rounded, size: 18, color: OpsColors.actNow),
                       onPressed: () async {
                         final messenger = ScaffoldMessenger.of(context);

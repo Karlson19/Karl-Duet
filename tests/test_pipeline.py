@@ -291,7 +291,7 @@ async def test_boss_716am_reply_inside_daily_smsc_thread_full_lifecycle() -> Non
             rfc_message_id="<boss1@nalosolutions.com>",
             from_name="Eric Boss",
             from_email="boss@nalosolutions.com",
-            to_emails=["teammate@company.example.com", "alex@company.example.com", "noc@nalosolutions.com"],
+            to_emails=["teammate@company.example.com", "alex@company.example.com", "noc@company.example.com"],
             subject="Re: Daily SMSC Report",
             body_text="@Alex please find out why the counts are lower. Please acknowledge.",
             labels=["INBOX", "UNREAD"],
@@ -537,7 +537,7 @@ async def test_client_sms_escalation_drafts_and_never_auto_sends() -> None:
             thread_id="t_client",
             from_name="Stephan",
             from_email="stephan@partnerbank.com",
-            to_emails=["noc@nalosolutions.com"],
+            to_emails=["noc@company.example.com"],
             subject="PENDING DELIVERY OF SMS (SENDER: FirstBankGH) (NUMBER: 233200000001)",
             body_text="Please can we have an update on number 233200000001?",
         )

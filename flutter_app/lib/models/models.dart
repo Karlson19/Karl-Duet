@@ -461,14 +461,20 @@ class MorningBrief {
 class LlmTargetInfo {
   final String provider;
   final String model;
+  final String account; // provider plus key slot ("openrouter#2") when a provider has several keys
+  final String targetKey; // matches cooldown provider_model, e.g. "openrouter#2:model"
 
-  const LlmTargetInfo({required this.provider, required this.model});
+  const LlmTargetInfo({required this.provider, required this.model, String? account, String? targetKey})
+      : account = account ?? provider,
+        targetKey = targetKey ?? '$provider:$model';
 
-  String get key => '$provider:$model';
+  String get key => targetKey;
 
   factory LlmTargetInfo.fromJson(Map<String, dynamic> j) => LlmTargetInfo(
         provider: (j['provider'] ?? '').toString(),
         model: (j['model'] ?? '').toString(),
+        account: j['account']?.toString(),
+        targetKey: j['key']?.toString(),
       );
 }
 

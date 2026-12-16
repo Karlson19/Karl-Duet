@@ -5,6 +5,7 @@ import '../models/models.dart';
 import '../services/native_bridge.dart';
 import '../state/app_controller.dart';
 import '../theme/ops_theme.dart';
+import '../widgets/jarvis_overlay.dart';
 import '../widgets/motion_widgets.dart';
 import '../widgets/ops_widgets.dart';
 
@@ -336,7 +337,7 @@ class _DuetScreenState extends State<DuetScreen> {
                     textInputAction: TextInputAction.send,
                     onSubmitted: _send,
                     decoration: const InputDecoration(
-                      hintText: 'Ask Karl Duet or tap Mic to speak…',
+                      hintText: 'Ask Karl Duet anything…',
                       border: InputBorder.none,
                       enabledBorder: InputBorder.none,
                       focusedBorder: InputBorder.none,
@@ -346,7 +347,7 @@ class _DuetScreenState extends State<DuetScreen> {
                   ),
                 ),
                 IconButton(
-                  tooltip: c.isRecordingVoice ? 'Stop & send voice' : 'Speak (Local Faster-Whisper)',
+                  tooltip: c.isRecordingVoice ? 'Stop and send' : 'Dictate a message',
                   onPressed: (c.isChatThinking || c.isTranscribingVoice) ? null : _toggleVoice,
                   icon: c.isTranscribingVoice
                       ? const SizedBox(
@@ -360,18 +361,49 @@ class _DuetScreenState extends State<DuetScreen> {
                           color: c.isRecordingVoice ? OpsColors.actNow : OpsColors.accent,
                         ),
                 ),
-                const SizedBox(width: 2),
-                SizedBox(
-                  width: 36,
-                  height: 36,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      padding: EdgeInsets.zero,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    onPressed: c.isChatThinking ? null : () => _send(_inputCtrl.text),
-                    child: const Icon(Icons.arrow_upward_rounded, size: 18),
-                  ),
+                // Empty composer: talk to Jarvis. Typed text: send it.
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _inputCtrl,
+                  builder: (context, value, _) {
+                    final hasText = value.text.trim().isNotEmpty;
+                    return SizedBox.square(
+                      dimension: 48,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 160),
+                        switchInCurve: const Cubic(0.23, 1, 0.32, 1),
+                        transitionBuilder: (child, anim) => FadeTransition(
+                          opacity: anim,
+                          child: ScaleTransition(
+                            scale: Tween<double>(begin: 0.9, end: 1).animate(anim),
+                            child: child,
+                          ),
+                        ),
+                        child: hasText
+                            ? Center(
+                                key: const ValueKey('send'),
+                                child: SizedBox.square(
+                                  dimension: 36,
+                                  child: FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      padding: EdgeInsets.zero,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                    ),
+                                    onPressed:
+                                        c.isChatThinking ? null : () => _send(_inputCtrl.text),
+                                    child: const Icon(Icons.arrow_upward_rounded, size: 18),
+                                  ),
+                                ),
+                              )
+                            : JarvisVoiceButton(
+                                key: const ValueKey('jarvis'),
+                                controller: c,
+                                heroTag: 'jarvis-orb-duet',
+                              ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),

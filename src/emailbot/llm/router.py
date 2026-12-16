@@ -31,6 +31,7 @@ from pydantic import BaseModel, ValidationError
 from emailbot.config import Settings
 from emailbot.db import Database
 from emailbot.llm.models import LLMCallResult
+from emailbot.llm.providers import PRESETS, ProviderModelCatalog, preset_api_key, preset_base_url
 from emailbot.llm.openrouter_catalog import OpenRouterCatalog
 from emailbot.logging_setup import get_logger
 
@@ -55,10 +56,16 @@ class ModelTarget:
     api_key: str
     extra_headers: dict[str, str] = field(default_factory=dict)
     supports_json_mode: bool = True
+    key_slot: int = 0  # index into the provider's key pool (KEY=a,b,c in .env)
+
+    @property
+    def account(self) -> str:
+        """Provider plus key slot: rate limits and auth failures are per key, not per provider."""
+        return self.provider if self.key_slot == 0 else f"{self.provider}#{self.key_slot + 1}"
 
     @property
     def key(self) -> str:
-        return f"{self.provider}:{self.model}"
+        return f"{self.account}:{self.model}"
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -113,7 +120,9 @@ def _default_client_factory(target: ModelTarget, timeout: float) -> AsyncOpenAI:
 
 
 class FreeLLMRouter:
-    """OpenAI-compatible failover router across Groq, OpenRouter :free, Gemini, and Ollama."""
+    """OpenAI-compatible failover router across Groq, Gemini, OpenRouter :free, Ollama and the
+    extra presets in emailbot.llm.providers (Cerebras, Mistral, SambaNova, NVIDIA, GitHub Models,
+    Cloudflare, Anthropic)."""
 
     def __init__(
         self,
@@ -122,15 +131,17 @@ class FreeLLMRouter:
         *,
         catalog: OpenRouterCatalog | None = None,
         client_factory: ClientFactory | None = None,
+        model_catalog: ProviderModelCatalog | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.catalog = catalog or OpenRouterCatalog(settings, db)
+        self.model_catalog = model_catalog or ProviderModelCatalog(db)
         self._client_factory = client_factory or _default_client_factory
         self._clients: dict[str, Any] = {}
 
     def _get_client(self, target: ModelTarget) -> Any:
-        cache_key = f"{target.provider}|{target.base_url}"
+        cache_key = f"{target.account}|{target.base_url}"
         if cache_key not in self._clients:
             self._clients[cache_key] = self._client_factory(
                 target, float(self.settings.llm_timeout_seconds)
@@ -139,61 +150,48 @@ class FreeLLMRouter:
 
     async def build_targets(self) -> list[ModelTarget]:
         targets: list[ModelTarget] = []
+
+        def add(provider: str, models: list[str], base_url: str, keys: list[str], **kw: Any) -> None:
+            # Best model on every key before the next model: quality first, then quota
+            for model in models:
+                for slot, key in enumerate(keys):
+                    targets.append(
+                        ModelTarget(
+                            provider=provider, model=model, base_url=base_url,
+                            api_key=key, key_slot=slot, **kw,
+                        )
+                    )
+
         for provider in self.settings.provider_order_list():
-            if provider == "groq" and self.settings.groq_api_key:
-                for model in self.settings.groq_model_list():
-                    targets.append(
-                        ModelTarget(
-                            provider="groq",
-                            model=model,
-                            base_url=GROQ_BASE_URL,
-                            api_key=self.settings.groq_api_key,
-                            supports_json_mode=True,
-                        )
-                    )
-            elif provider == "gemini" and self.settings.gemini_api_key:
-                for model in self.settings.gemini_model_list():
-                    targets.append(
-                        ModelTarget(
-                            provider="gemini",
-                            model=model,
-                            base_url=GEMINI_OPENAI_BASE_URL,
-                            api_key=self.settings.gemini_api_key,
-                            supports_json_mode=True,
-                        )
-                    )
-            elif provider == "openrouter" and self.settings.openrouter_api_key:
+            keys = self.settings.api_keys(provider)
+            if provider == "groq" and keys:
+                add("groq", self.settings.groq_model_list(), GROQ_BASE_URL, keys)
+            elif provider == "gemini" and keys:
+                add("gemini", self.settings.gemini_model_list(), GEMINI_OPENAI_BASE_URL, keys)
+            elif provider == "openrouter" and keys:
                 models = await self.catalog.get_ranked_models()
                 for fb in self.settings.openrouter_fallback_list():
                     if fb not in models:
                         models.append(fb)
-                for model in models:
-                    targets.append(
-                        ModelTarget(
-                            provider="openrouter",
-                            model=model,
-                            base_url=OPENROUTER_BASE_URL,
-                            api_key=self.settings.openrouter_api_key,
-                            extra_headers={
-                                "HTTP-Referer": "https://localhost/emailbot",
-                                "X-Title": "EmailBot Self-Hosted Assistant",
-                            },
-                            supports_json_mode=True,
-                        )
-                    )
+                add(
+                    "openrouter", models, OPENROUTER_BASE_URL, keys,
+                    extra_headers={
+                        "HTTP-Referer": "https://localhost/emailbot",
+                        "X-Title": "EmailBot Self-Hosted Assistant",
+                    },
+                )
+            elif provider in PRESETS and keys and preset_api_key(self.settings, provider):
+                preset = PRESETS[provider]
+                models = await self.model_catalog.models_for(self.settings, preset, keys[0])
+                add(
+                    provider, models, preset_base_url(self.settings, preset), keys,
+                    supports_json_mode=preset.json_mode,
+                )
             elif provider == "ollama" and self.settings.ollama_base_url:
                 base = self.settings.ollama_base_url.rstrip("/")
                 if not base.endswith("/v1"):
                     base = f"{base}/v1"
-                targets.append(
-                    ModelTarget(
-                        provider="ollama",
-                        model=self.settings.ollama_model,
-                        base_url=base,
-                        api_key="ollama",
-                        supports_json_mode=True,
-                    )
-                )
+                add("ollama", [self.settings.ollama_model], base, ["ollama"])
         return targets
 
     async def _invoke_once(
@@ -234,15 +232,16 @@ class FreeLLMRouter:
         targets = await self.build_targets()
         if not targets:
             raise AllLLMProvidersExhaustedError(
-                "No LLM providers configured. Set GROQ_API_KEY, OPENROUTER_API_KEY, "
-                "GEMINI_API_KEY, or OLLAMA_BASE_URL in .env."
+                "No LLM providers configured. Set at least one key in .env: GROQ_API_KEY, "
+                "CEREBRAS_API_KEY, GEMINI_API_KEY, MISTRAL_API_KEY, OPENROUTER_API_KEY, ... "
+                "or OLLAMA_BASE_URL (see .env.example)."
             )
 
         errors: list[str] = []
         skipped_providers: set[str] = set()
 
         for target in targets:
-            if target.provider in skipped_providers:
+            if target.account in skipped_providers:
                 continue
 
             cooldown_until = await self.db.get_provider_cooldown(target.key)
@@ -305,8 +304,8 @@ class FreeLLMRouter:
 
             except (AuthenticationError, PermissionDeniedError) as exc:
                 await self.db.set_provider_cooldown(target.key, 1800, f"auth: {exc}")
-                skipped_providers.add(target.provider)
-                log.error("llm_auth_failed", provider=target.provider, error=str(exc))
+                skipped_providers.add(target.account)
+                log.error("llm_auth_failed", provider=target.account, error=str(exc))
                 errors.append(f"{target.key}: auth failed")
 
             except (APITimeoutError, APIConnectionError, APIStatusError) as exc:

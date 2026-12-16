@@ -242,6 +242,35 @@ class EmailBotApi {
     return (body['marked_read'] as num?)?.toInt() ?? 0;
   }
 
+  // --- Connections (Google Calendar, ...) ---
+
+  Future<Map<String, dynamic>> getConnections() async {
+    final resp = await _client.get(_uri('/api/connections'), headers: _headers).timeout(const Duration(seconds: 20));
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> startConnection(String connectorId, String redirectUri) async {
+    final resp = await _client
+        .post(
+          _uri('/api/connections/$connectorId/start'),
+          headers: _headers,
+          body: jsonEncode({'redirect_uri': redirectUri}),
+        )
+        .timeout(const Duration(seconds: 15));
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> finishConnection({required String state, String? code, String? error}) async {
+    final resp = await _client
+        .post(
+          _uri('/api/connections/finish'),
+          headers: _headers,
+          body: jsonEncode({'state': state, 'code': code, 'error': error}),
+        )
+        .timeout(const Duration(seconds: 40));
+    return _decode(resp);
+  }
+
   Future<int> triggerPoll() async {
     final resp = await _client.post(_uri('/api/poll'), headers: _headers).timeout(const Duration(seconds: 30));
     final body = await _decode(resp);

@@ -307,7 +307,7 @@ AppController _buildDenseController() {
   c.personalTasks = [
     PersonalTaskItem.fromJson({
       'id': 'tsk_1',
-      'title': 'Check Exness bot logs and verify equity',
+      'title': 'Check production server logs and verify latency',
       'notes': '',
       'priority': 'high',
       'category': 'personal',

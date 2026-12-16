@@ -134,6 +134,16 @@ class NativeBridge {
     } catch (_) {}
   }
 
+  /// Opens an https link in the user's browser (Google sign-in must not run in a WebView).
+  static Future<bool> openUrl(String url) async {
+    if (!isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openUrl', {'url': url}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> shareImageBytes(
     Uint8List pngBytes, {
     String filename = 'karl_duet_card.png',
@@ -191,5 +201,18 @@ class NativeBridge {
         'online': online,
       });
     } catch (_) {}
+  }
+
+  /// Loudness of the voice recording in progress, 0 (silence) to 1 (very
+  /// loud). Reads MediaRecorder.getMaxAmplitude, so it only moves while a
+  /// voice recording is running. Drives the Jarvis orb while it listens.
+  static Future<double> getMicLevel() async {
+    if (!isAndroid) return 0;
+    try {
+      final level = await _channel.invokeMethod<double>('getMicLevel');
+      return (level ?? 0).clamp(0.0, 1.0);
+    } catch (_) {
+      return 0;
+    }
   }
 }

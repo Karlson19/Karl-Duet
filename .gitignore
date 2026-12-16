@@ -44,3 +44,4 @@ flutter_app/android/*.iml
 flutter_app/linux/flutter/ephemeral/
 *.apk
 *.aab
+.claude/

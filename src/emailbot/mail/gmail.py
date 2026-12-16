@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 from datetime import datetime, timezone
 from email.message import EmailMessage as StdEmailMessage
 from email.mime.text import MIMEText
@@ -175,16 +174,22 @@ class GmailProvider:
         self.token_path = Path(token_path)
         self.credentials_path = Path(credentials_path) if credentials_path else None
         self._creds: Credentials | None = None
+        self._creds_mtime: int | None = None
         self._label_cache: dict[str, str] = {}  # lower(name) -> label_id
 
     def _load_credentials(self) -> Credentials:
-        if self._creds is None:
-            if not self.token_path.exists():
-                raise MailAuthError(
-                    f"Gmail token file not found at {self.token_path}. "
-                    "Run `python scripts/auth_gmail.py` first."
-                )
-            self._creds = Credentials.from_authorized_user_file(str(self.token_path), GMAIL_SCOPES)
+        if not self.token_path.exists():
+            raise MailAuthError(
+                f"Gmail token file not found at {self.token_path}. "
+                "Run `python scripts/auth_gmail.py` first."
+            )
+        mtime = self.token_path.stat().st_mtime_ns
+        if self._creds is None or mtime != self._creds_mtime:
+            # Reload on change: connecting Calendar rewrites token.json with more scopes, and a
+            # stale in-memory copy must never be saved back over it on the next refresh.
+            # No scopes argument: keep every scope the file grants (Gmail + Calendar + ...).
+            self._creds = Credentials.from_authorized_user_file(str(self.token_path))
+            self._creds_mtime = mtime
 
         if not self._creds.valid:
             if self._creds.expired and self._creds.refresh_token:
@@ -203,12 +208,10 @@ class GmailProvider:
         return self._creds
 
     def _save_credentials(self, creds: Credentials) -> None:
-        self.token_path.parent.mkdir(parents=True, exist_ok=True)
-        self.token_path.write_text(creds.to_json(), encoding="utf-8")
-        try:
-            os.chmod(self.token_path, 0o600)
-        except OSError:
-            pass
+        from emailbot.connections.google import write_token_atomic
+
+        write_token_atomic(self.token_path, creds.to_json())
+        self._creds_mtime = self.token_path.stat().st_mtime_ns
 
     def _service(self) -> Any:
         creds = self._load_credentials()

@@ -7,7 +7,7 @@ import json
 import random
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from emailbot.approvals.base import ApprovalChannel, NullApprovalChannel
@@ -105,6 +105,9 @@ from emailbot.security.prompt_guard import (
 )
 from emailbot.security.sanitizer import sanitize_email_content
 
+if TYPE_CHECKING:
+    from emailbot.connections.calendar import GoogleCalendar
+
 log = get_logger(__name__)
 
 KV_PAUSED_UNTIL = "paused_until"
@@ -170,6 +173,7 @@ class EmailPipeline:
         self.llm = llm
         self.approvals: ApprovalChannel = approvals or NullApprovalChannel()
         self.events: EventBus = events or EventBus()
+        self.calendar: GoogleCalendar | None = None  # set by the app when Calendar is configured
         # Message IDs currently being processed; stops two overlapping polls handling the same email.
         self._in_flight: set[str] = set()
 
@@ -1242,9 +1246,20 @@ class EmailPipeline:
     async def generate_morning_brief(
         self, *, lookback_hours: int | None = None, now: datetime | None = None
     ) -> MorningBriefData:
+        agenda = await self.calendar_agenda(now=now)
         return await build_morning_brief(
-            self.settings, self.db, lookback_hours=lookback_hours, now=now
+            self.settings, self.db, lookback_hours=lookback_hours, now=now, agenda=agenda
         )
+
+    async def calendar_agenda(self, now: datetime | None = None) -> list[str]:
+        """Today/tomorrow meetings, or [] when Calendar isn't connected. Never raises."""
+        if self.calendar is None:
+            return []
+        try:
+            return await self.calendar.agenda_lines(now=now)
+        except Exception as exc:  # the brief and chat must work without a calendar
+            log.warning("calendar_agenda_failed", error=str(exc)[:200])
+            return []
 
     async def maybe_send_scheduled_morning_brief(self, now: datetime | None = None) -> bool:
         last_date = await self.db.get_kv(KV_LAST_BRIEF_DATE)
@@ -1343,6 +1358,10 @@ class EmailPipeline:
             f"User: {self.settings.user_email} | VIP Auto-Ack: {self.settings.vip_auto_ack_enabled} | Paused: {paused} | Watch Quiet: {quiet}",
             f"Today Metrics (UTC): {metrics}",
         ]
+        agenda = await self.calendar_agenda()
+        if agenda:
+            lines.append("Calendar (Google, read-only):")
+            lines.extend(f"  - {a}" for a in agenda[:12])
         if rel_memories:
             lines.append(format_memories_for_prompt(rel_memories))
         if open_tasks:

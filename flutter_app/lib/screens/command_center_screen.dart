@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../state/app_controller.dart';
 import '../theme/ops_theme.dart';
+import '../widgets/jarvis_overlay.dart';
 import '../widgets/motion_widgets.dart';
 import '../widgets/ops_widgets.dart';
 import 'triage_deck_screen.dart';
@@ -31,94 +32,6 @@ class CommandCenterScreen extends StatelessWidget {
     } catch (e) {
       if (context.mounted) _snack(context, 'Error: $e');
     }
-  }
-
-  Future<void> _openJarvisSheet(BuildContext context) async {
-    controller.startJarvisMorningMode();
-    await showModalBottomSheet<void>(
-      context: context,
-      isDismissible: false,
-      enableDrag: false,
-      useSafeArea: true,
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => ListenableBuilder(
-        listenable: controller,
-        builder: (_, _) {
-          final mood = controller.jarvisPhase == 'listening'
-              ? AgentMood.urgent
-              : controller.jarvisPhase == 'thinking'
-                  ? AgentMood.thinking
-                  : AgentMood.calm;
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(22, 22, 22, 28),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const SignalBadge(label: 'JARVIS HANDS-FREE MODE', color: OpsColors.accent),
-                const SizedBox(height: 20),
-                AgentOrb(mood: mood, size: 84),
-                const SizedBox(height: 16),
-                Text(
-                  controller.jarvisPhase.toUpperCase(),
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.4,
-                    color: OpsColors.accent,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  controller.jarvisSubtitle.isEmpty
-                      ? 'Speaking live overnight briefing…'
-                      : controller.jarvisSubtitle,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(ctx).textTheme.bodyMedium,
-                ),
-                const SizedBox(height: 16),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Always-Active "Hey Jarvis" Wake Word',
-                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
-                  subtitle: Text(
-                    controller.wakeWordEnabled
-                        ? controller.wakeWordStatus
-                        : 'Say "Hey Jarvis, is it gonna rain?" or "Jarvis, Ghana news" anytime.',
-                    style: const TextStyle(fontSize: 11.5),
-                  ),
-                  value: controller.wakeWordEnabled,
-                  onChanged: (v) async {
-                    if (v) await controller.stopJarvisMode();
-                    await controller.toggleWakeWord(v);
-                  },
-                ),
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: OpsColors.actNow,
-                      side: const BorderSide(color: OpsColors.actNow),
-                    ),
-                    onPressed: () async {
-                      await controller.stopJarvisMode();
-                      if (ctx.mounted) Navigator.of(ctx).pop();
-                    },
-                    icon: const Icon(Icons.stop_rounded),
-                    label: const Text('Exit Hands-Free Mode'),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-    await controller.stopJarvisMode();
   }
 
   Future<void> _openCatchupSheet(BuildContext context) async {
@@ -572,16 +485,20 @@ class CommandCenterScreen extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Wrap(
-                      spacing: 4,
-                      runSpacing: 6,
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
+                    JarvisLaunchTile(controller: controller, heroTag: 'jarvis-orb-radar'),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Divider(height: 1),
+                    ),
+                    LayoutBuilder(
+                      builder: (context, box) {
+                        final cols = box.maxWidth >= 520 ? 4 : 2;
+                        final cell = (box.maxWidth - 4 * (cols - 1)) / cols;
+                        final actions = <Widget>[
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 6),
-                            visualDensity: VisualDensity.compact,
+                            alignment: Alignment.centerLeft,
                           ),
                           onPressed: () async {
                             final ok = await controller.toggleWakeWord(!controller.wakeWordEnabled);
@@ -615,16 +532,7 @@ class CommandCenterScreen extends StatelessWidget {
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 6),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                          onPressed: () => _openJarvisSheet(context),
-                          icon: const Icon(Icons.mic_rounded, size: 15, color: OpsColors.accent),
-                          label: const Text('Jarvis', style: TextStyle(fontSize: 12.5)),
-                        ),
-                        TextButton.icon(
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            visualDensity: VisualDensity.compact,
+                            alignment: Alignment.centerLeft,
                           ),
                           onPressed: () => _openCatchupSheet(context),
                           icon: const Icon(Icons.bolt_rounded, size: 15, color: OpsColors.fyi),
@@ -633,7 +541,7 @@ class CommandCenterScreen extends StatelessWidget {
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 6),
-                            visualDensity: VisualDensity.compact,
+                            alignment: Alignment.centerLeft,
                           ),
                           onPressed: () => openSpeedTriageDeck(context, controller),
                           icon: const Icon(Icons.style_rounded, size: 15, color: OpsColors.healthy),
@@ -642,33 +550,35 @@ class CommandCenterScreen extends StatelessWidget {
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 6),
-                            visualDensity: VisualDensity.compact,
+                            alignment: Alignment.centerLeft,
                           ),
                           onPressed: () => _openEodWrapupSheet(context),
                           icon: const Icon(Icons.nights_stay_outlined, size: 15, color: OpsColors.fyi),
                           label: const Text('EOD', style: TextStyle(fontSize: 12.5)),
                         ),
-                        SignalBadge(
-                          label: (st?.shiftMode ?? 'on_shift').replaceAll('_', ' ').toUpperCase(),
-                          color: (st?.shiftMode ?? 'on_shift') == 'on_shift'
-                              ? OpsColors.healthy
-                              : OpsColors.watch,
-                        ),
-                      ],
+                      ];
+                        return Wrap(
+                          spacing: 4,
+                          children: [
+                            for (final a in actions) SizedBox(width: cell, child: a),
+                          ],
+                        );
+                      },
                     ),
                     const SizedBox(height: 8),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
+                    // Shift mode: the selected chip is the current mode.
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
                           for (final (mode, lbl, col) in const [
                             ('on_shift', 'On-Shift', OpsColors.healthy),
                             ('night_watch', 'Night Watch', OpsColors.accent),
                             ('off_shift', 'Off-Shift', OpsColors.watch),
                             ('pto', 'PTO', OpsColors.actNow),
                           ])
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
+                            Semantics(
+                              label: 'Shift mode',
                               child: ChoiceChip(
                                 showCheckmark: false,
                                 selected: (st?.shiftMode ?? 'on_shift') == mode,
@@ -688,8 +598,7 @@ class CommandCenterScreen extends StatelessWidget {
                                 ),
                               ),
                             ),
-                        ],
-                      ),
+                      ],
                     ),
                   ],
                 ),

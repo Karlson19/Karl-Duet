@@ -19,6 +19,7 @@ from emailbot.approvals.base import ApprovalChannel, CompositeApprovalChannel, N
 from emailbot.approvals.ntfy import NtfyNotificationChannel
 from emailbot.approvals.telegram import TelegramApprovalChannel
 from emailbot.config import Settings, load_rules
+from emailbot.connections.calendar import GoogleCalendar
 from emailbot.db import Database, utc_now_iso
 from emailbot.engine.pipeline import EmailPipeline
 from emailbot.events import EventBus
@@ -82,6 +83,7 @@ class EmailBotRunner:
             approvals=self.approvals,
             events=self.events,
         )
+        self.pipeline.calendar = GoogleCalendar(settings.gmail_token_path, settings.timezone)
         if tg_channel is not None:
             tg_channel.bind_pipeline(self.pipeline)
 

@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from emailbot import __version__
 from emailbot.config import RulesConfig, Settings, save_rules
 from emailbot.engine.pipeline import EmailPipeline, RevisionUnavailableError
+from emailbot.connections.google import ConnectError, GoogleConnect
 from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio
 from emailbot.logging_setup import get_logger
 from emailbot.mail.report_formatter import format_structured_report
@@ -122,6 +123,16 @@ class MonitorEndpointRequest(BaseModel):
     method: str = Field(default="GET", pattern=r"^(GET|HEAD|get|head)$")
     expected_status: int = Field(default=200, ge=100, le=599)
     enabled: bool = True
+
+
+class ConnectStartRequest(BaseModel):
+    redirect_uri: str = Field(min_length=10, max_length=200)
+
+
+class ConnectFinishRequest(BaseModel):
+    state: str = Field(min_length=8, max_length=200)
+    code: str | None = Field(default=None, max_length=2000)
+    error: str | None = Field(default=None, max_length=200)
 
 
 class PlaybookStepToggleRequest(BaseModel):
@@ -477,7 +488,10 @@ def create_api_app(
         return {
             "provider_order": settings.provider_order_list(),
             "privacy_mode": settings.llm_privacy_mode,
-            "targets": [{"provider": t.provider, "model": t.model} for t in targets],
+            "targets": [
+                {"provider": t.provider, "model": t.model, "account": t.account, "key": t.key}
+                for t in targets
+            ],
             "active_cooldowns": cooldowns,
             "today_provider_calls": {
                 k.replace("llm_provider:", ""): v
@@ -485,6 +499,32 @@ def create_api_app(
                 if k.startswith("llm_provider:")
             },
         }
+
+    # --- Connections (one-tap Google Calendar, ...) ---
+    google_connect = GoogleConnect(settings, pipeline.db, pipeline.calendar)
+
+    @app.get("/api/connections", dependencies=[Depends(require_auth)])
+    async def list_connections() -> dict[str, Any]:
+        return await google_connect.status()
+
+    @app.post("/api/connections/{connector_id}/start", dependencies=[Depends(require_auth)])
+    async def start_connection(connector_id: str, body: ConnectStartRequest) -> dict[str, Any]:
+        try:
+            return await google_connect.start(connector_id, body.redirect_uri)
+        except ConnectError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/connections/finish", dependencies=[Depends(require_auth)])
+    async def finish_connection(body: ConnectFinishRequest) -> dict[str, Any]:
+        try:
+            return await google_connect.finish(body.state, code=body.code, error=body.error)
+        except ConnectError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/calendar/agenda", dependencies=[Depends(require_auth)])
+    async def calendar_agenda() -> dict[str, Any]:
+        connected = pipeline.calendar is not None and pipeline.calendar.connected()
+        return {"connected": connected, "items": await pipeline.calendar_agenda() if connected else []}
 
     @app.get("/api/audit", dependencies=[Depends(require_auth)])
     async def list_audit(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:

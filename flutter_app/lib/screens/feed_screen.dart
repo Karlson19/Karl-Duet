@@ -29,6 +29,7 @@ class _FeedScreenState extends State<FeedScreen> {
   bool _searchingGmail = false;
   String? _copyingId;
   List<GmailSearchItem> _gmailResults = const [];
+  String _lastGmailQuery = '';
   final _searchCtrl = TextEditingController();
 
   @override
@@ -76,12 +77,22 @@ class _FeedScreenState extends State<FeedScreen> {
     }
   }
 
+  void _clearSearch() {
+    _searchCtrl.clear();
+    setState(() {
+      _query = '';
+      _gmailResults = const [];
+      _lastGmailQuery = '';
+    });
+  }
+
   Future<void> _runGmailSearch() async {
     final q = _searchCtrl.text.trim();
     if (q.isEmpty) return;
     setState(() {
       _gmailMode = true;
       _searchingGmail = true;
+      _lastGmailQuery = q;
     });
     try {
       final results = await widget.controller.searchGmail(q);
@@ -129,103 +140,95 @@ class _FeedScreenState extends State<FeedScreen> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _searchCtrl,
-                  textInputAction: TextInputAction.search,
-                  onChanged: (v) => setState(() => _query = v.trim()),
-                  onSubmitted: (_) {
-                    if (_gmailMode) _runGmailSearch();
-                  },
-                  decoration: InputDecoration(
-                    hintText: _gmailMode
-                        ? 'Search entire Gmail archive…'
-                        : 'Filter alerts, banks, servers…',
-                    prefixIcon: Icon(
-                      _gmailMode ? Icons.travel_explore_rounded : Icons.search_rounded,
-                      size: 18,
-                    ),
-                    suffixIcon: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_query.isNotEmpty)
-                          IconButton(
-                            icon: const Icon(Icons.close_rounded, size: 17),
-                            onPressed: () {
-                              _searchCtrl.clear();
-                              setState(() {
-                                _query = '';
-                                _gmailResults = const [];
-                              });
-                            },
-                          ),
-                        if (_gmailMode)
-                          IconButton(
-                            icon: const Icon(Icons.arrow_forward_rounded,
-                                size: 18, color: OpsColors.accent),
-                            onPressed: _runGmailSearch,
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
+          child: TextField(
+            controller: _searchCtrl,
+            textInputAction: TextInputAction.search,
+            onChanged: (v) => setState(() => _query = v.trim()),
+            onSubmitted: (_) {
+              if (_gmailMode) _runGmailSearch();
+            },
+            decoration: InputDecoration(
+              hintText: _gmailMode ? 'Search all of Gmail…' : 'Filter by sender, bank or server…',
+              prefixIcon: Icon(
+                _gmailMode ? Icons.travel_explore_rounded : Icons.search_rounded,
+                size: 18,
               ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: widget.controller.isMarkingRead
-                    ? null
-                    : () async {
-                        try {
-                          final msg = await widget.controller.markInboxRead(scope: 'all_inbox');
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context)
-                                .showSnackBar(SnackBar(content: Text(msg)));
-                          }
-                        } catch (e) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context)
-                                .showSnackBar(SnackBar(content: Text('Error: $e')));
-                          }
-                        }
-                      },
-                icon: widget.controller.isMarkingRead
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 1.8),
-                      )
-                    : const Icon(Icons.done_all_rounded, size: 16),
-                label: const Text('Read All'),
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_query.isNotEmpty)
+                    IconButton(
+                      tooltip: 'Clear search',
+                      icon: const Icon(Icons.close_rounded, size: 17),
+                      onPressed: _clearSearch,
+                    ),
+                  if (_gmailMode)
+                    IconButton(
+                      tooltip: 'Search Gmail',
+                      icon: const Icon(
+                        Icons.arrow_forward_rounded,
+                        size: 18,
+                        color: OpsColors.accent,
+                      ),
+                      onPressed: _runGmailSearch,
+                    ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          child: Row(
             children: [
-              SegmentedButton<bool>(
-                showSelectedIcon: false,
-                segments: const [
-                  ButtonSegment(value: false, label: Text('Triaged Feed')),
-                  ButtonSegment(value: true, label: Text('All Gmail')),
-                ],
-                selected: {_gmailMode},
-                onSelectionChanged: (s) {
-                  setState(() => _gmailMode = s.first);
-                  if (_gmailMode && _searchCtrl.text.trim().isNotEmpty) _runGmailSearch();
-                },
+              Expanded(
+                child: SegmentedButton<bool>(
+                  showSelectedIcon: false,
+                  expandedInsets: EdgeInsets.zero,
+                  segments: const [
+                    ButtonSegment(value: false, label: Text('Triaged')),
+                    ButtonSegment(value: true, label: Text('All Gmail')),
+                  ],
+                  selected: {_gmailMode},
+                  onSelectionChanged: (s) {
+                    setState(() => _gmailMode = s.first);
+                    if (_gmailMode && _searchCtrl.text.trim().isNotEmpty) _runGmailSearch();
+                  },
+                ),
               ),
-              const Text(
-                'Swipe → Read · ← Snooze',
-                style: TextStyle(fontFamily: 'monospace', fontSize: 10, color: OpsColors.fyi),
-              ),
+              if (!_gmailMode) ...[
+                const SizedBox(width: 8),
+                IconButton.outlined(
+                  tooltip: 'Mark all read',
+                  style: IconButton.styleFrom(
+                    side: BorderSide(color: Theme.of(context).colorScheme.outline),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: widget.controller.isMarkingRead || all.isEmpty
+                      ? null
+                      : () async {
+                          try {
+                            final msg = await widget.controller.markInboxRead(scope: 'all_inbox');
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context)
+                                  .showSnackBar(SnackBar(content: Text(msg)));
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context)
+                                  .showSnackBar(SnackBar(content: Text('Error: $e')));
+                            }
+                          }
+                        },
+                  icon: widget.controller.isMarkingRead
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      : const Icon(Icons.done_all_rounded, size: 18),
+                ),
+              ],
             ],
           ),
         ),
@@ -271,10 +274,18 @@ class _FeedScreenState extends State<FeedScreen> {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     }
     if (_gmailResults.isEmpty) {
+      if (_lastGmailQuery.isNotEmpty) {
+        return EmptyOpsState(
+          icon: Icons.search_off_rounded,
+          title: 'No Gmail results for “$_lastGmailQuery”',
+          subtitle: 'Try a sender address, a bank name or a server, or use Gmail operators like from:lead.',
+          action: TextButton(onPressed: _clearSearch, child: const Text('Clear search')),
+        );
+      }
       return const EmptyOpsState(
         icon: Icons.travel_explore_rounded,
-        title: 'Search entire Gmail archive',
-        subtitle: 'Type a sender, server, or bank (e.g. "FirstBankGH" or "from:lead") and tap Enter.',
+        title: 'Search all of Gmail',
+        subtitle: 'Type a sender, server or bank (for example FirstBankGH or from:lead), then press Enter.',
       );
     }
     return ListView.separated(
@@ -329,25 +340,64 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
+  Widget _buildEmptyFeed() {
+    final c = widget.controller;
+    if (c.inbox.isEmpty && c.isLoading) {
+      return const _FeedSkeleton();
+    }
+    if (c.inbox.isEmpty && c.errorMessage != null) {
+      return EmptyOpsState(
+        icon: Icons.cloud_off_rounded,
+        title: 'Can’t reach your Karl Duet server',
+        subtitle: c.errorMessage!,
+        action: OutlinedButton.icon(
+          onPressed: () => c.refreshAll(),
+          icon: const Icon(Icons.refresh_rounded, size: 16),
+          label: const Text('Try again'),
+        ),
+      );
+    }
+    if (c.inbox.isEmpty) {
+      return const EmptyOpsState(
+        icon: Icons.inbox_rounded,
+        title: 'Inbox is quiet',
+        subtitle: 'New NOC alerts, reports and VIP threads land here as they arrive. Pull down to refresh.',
+      );
+    }
+    return EmptyOpsState(
+      icon: Icons.filter_alt_off_rounded,
+      title: _query.isNotEmpty ? 'Nothing matches “$_query”' : 'Nothing in this filter',
+      subtitle: 'Try another category or clear the search.',
+      action: TextButton(
+        onPressed: () {
+          _clearSearch();
+          setState(() => _selectedCategory = 'all');
+        },
+        child: const Text('Show everything'),
+      ),
+    );
+  }
+
   Widget _buildTriagedFeedBody(List<InboxItem> filtered) {
     return RefreshIndicator(
       onRefresh: () => widget.controller.refreshAll(),
       child: filtered.isEmpty
-          ? ListView(
-              children: const [
-                SizedBox(height: 70),
-                EmptyOpsState(
-                  icon: Icons.inbox_rounded,
-                  title: 'No matching emails',
-                  subtitle: 'Incoming NOC alerts, reports, and VIP threads appear here live.',
-                ),
-              ],
-            )
+          ? ListView(children: [const SizedBox(height: 56), _buildEmptyFeed()])
           : ListView.separated(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
-              itemCount: filtered.length,
+              itemCount: filtered.length + 1,
               separatorBuilder: (_, _) => const SizedBox(height: 8),
               itemBuilder: (ctx, i) {
+                if (i == filtered.length) {
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      'Swipe right to mark read, left to snooze 30 min.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                  );
+                }
                 final item = filtered[i];
                 return Dismissible(
                   key: ValueKey('feed_${item.messageId}'),
@@ -514,6 +564,55 @@ class _InboxRowCard extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// Placeholder rows while the first inbox sync is in flight.
+class _FeedSkeleton extends StatelessWidget {
+  const _FeedSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final block = isDark ? OpsColors.surfaceElevatedDark : OpsColors.surfaceElevatedLight;
+    Widget bar(double w, double h) => Container(
+      width: w,
+      height: h,
+      decoration: BoxDecoration(color: block, borderRadius: BorderRadius.circular(4)),
+    );
+    return Semantics(
+      label: 'Loading your inbox',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Column(
+          children: [
+            for (var i = 0; i < 4; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: GlassCard(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          bar(52, 16),
+                          const SizedBox(width: 8),
+                          Expanded(child: bar(double.infinity, 10)),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      bar(double.infinity, 13),
+                      const SizedBox(height: 8),
+                      bar(180, 10),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

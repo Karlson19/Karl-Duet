@@ -6,6 +6,11 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      WHISPER_CPU_THREADS: "${WHISPER_CPU_THREADS:-2}"
+      HOME: "/app/data"
+      HF_HOME: "/app/data/whisper_cache/hf"
+      XDG_CACHE_HOME: "/app/data/whisper_cache/xdg"
     volumes:
       - ./data:/app/data
       - ./config:/app/config
@@ -16,7 +21,7 @@ services:
       # Allows reaching Ollama running directly on a Linux Docker host
       - "host.docker.internal:host-gateway"
     cpus: "1.00"
-    mem_limit: 768m
+    mem_limit: 1024m
     logging:
       driver: json-file
       options:

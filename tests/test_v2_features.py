@@ -234,7 +234,7 @@ async def test_v2_api_endpoints_incidents_runbooks_magic_reply_search_shift_and_
         fwd = client.post(
             f"/api/messages/{sample_msg.id}/forward",
             headers=hdrs,
-            json={"to_email": "noc@nalosolutions.com", "note": "FYI please monitor"},
+            json={"to_email": "noc@company.example.com", "note": "FYI please monitor"},
         )
         assert fwd.status_code == 200
         assert len(mail.forwarded) == 1
@@ -625,7 +625,7 @@ async def test_v30_thread_teammate_replied_predictions_commitments_and_monitors(
     app = create_api_app(settings, pipeline)
     hdrs = {"Authorization": "Bearer v30-token"}
     with TestClient(app) as client:
-        # Thread Timeline detects teammate Maya replied after thr_m1!
+        # Thread Timeline detects teammate Courage replied after thr_m1!
         th = client.get("/api/messages/thr_m1/thread", headers=hdrs)
         assert th.status_code == 200
         tjson = th.json()
@@ -1097,7 +1097,7 @@ async def test_v50_memory_tribal_sla_reminders_eod_and_triage_deck(tmp_path: Pat
         chat_task = client.post(
             "/api/chat",
             headers=hdrs,
-            json={"message": "Remind me in 30 minutes to check Exness bot logs"},
+            json={"message": "Remind me in 30 minutes to check server logs"},
         )
         assert chat_task.status_code == 200
         assert "Personal Tasks" in chat_task.json()["answer"]
