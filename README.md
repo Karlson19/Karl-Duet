@@ -14,7 +14,7 @@ Built for high-volume operations inboxes, running **100% on free LLM tiers** and
 [![Docker](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 [![Tests](https://img.shields.io/badge/Tests-162%20Passing-22C55E)](#running-tests)
 
-[Why Karl Duet](#-why-karl-duet) · [Architecture](#-architecture) · [Features](#-features) · [Free LLM Pool](#-10-provider-free-llm-failover-pool) · [5-Min Setup](#-5-minute-quick-start) · [Mobile & Desktop App](#-flutter-app-android--linux--web) · [Commands](#-commands--api-reference)
+[Why Karl Duet](#why-karl-duet) · [Architecture](#architecture) · [Features](#features) · [Free LLM Pool](#10-provider-free-llm-failover-pool) · [5-Min Setup](#5-minute-quick-start) · [Mobile & Desktop App](#flutter-app-android--linux--web) · [Commands](#commands--api-reference)
 
 </div>
 
@@ -24,7 +24,7 @@ Built for high-volume operations inboxes, running **100% on free LLM tiers** and
 
 Operations and NOC engineers get buried under **hundreds to thousands of automated alerts every day**, while a single 7:00 AM `@mention` from your manager hidden inside a routine report thread can ruin your morning if you miss it.
 
-Karl Duet solves this for **\$0/month** on any Linux laptop or free-tier VPS:
+Karl Duet solves this for **$0/month** on any Linux laptop or free-tier VPS:
 
 - **Zero-token local triage:** Crushes 90%+ of routine monitoring noise (`3 NOC FYI`) locally in Python with **0 LLM calls**, while firing instant alerts for real incidents (`1 NOC Act now`) and deduplicated pings for `2 NOC Watch`.
 - **Never miss your boss or a client:** Detects human replies *inside* automated report threads, drafts a 1-2 sentence acknowledgment in **your real writing voice**, waits a randomized 90-240s human delay with 1-tap cancel/edit, and aborts automatically if you already replied manually.
@@ -35,22 +35,33 @@ Karl Duet solves this for **\$0/month** on any Linux laptop or free-tier VPS:
 ## Architecture
 
 ```mermaid
-flowchart LR
-    G["Gmail + Google Calendar"] --> S0["Stage 0: Local NOC Classifier\n(0 LLM tokens · metric-aware)"]
-    S0 -->|"Routine FYI"| ARC["Label / Mark Read / Archive"]
-    S0 -->|"Critical / Watch"| WR["War-Room Engine\nCorrelator · Slow-Bleed · Blasts"]
-    S0 -->|"VIP / Human / @mention"| SEC["Prompt Guard + Local PII Redactor"]
-    SEC --> LLM["10-Provider Free LLM Router\n(Auto-Discovery + Key Pools + Cooldowns)"]
-    LLM --> ACT["Atomic Draft / Delayed Auto-Ack\n+ Playbook & Ghost Drafts"]
-    WR --> DB[("SQLite WAL\nMemory · Tribal Brain · SLA Radar")]
+graph TD
+    IN["Gmail & Google Calendar"] --> S0["Stage 0: Local NOC Classifier<br/>0 LLM tokens, metric-aware"]
+
+    S0 -->|Routine FYI| ARC["Auto-Label, Mark Read & Archive"]
+    S0 -->|Act Now or Watch| WR["War-Room Engine<br/>Correlator, Slow-Bleed & Blasts"]
+    S0 -->|VIP or Human Mention| SEC["Prompt Guard & Local PII Redactor"]
+
+    SEC --> LLM["10-Provider Free LLM Router<br/>Auto-Discovery, Key Pools & Cooldowns"]
+    LLM --> ACT["Atomic Drafts & Delayed Auto-Ack<br/>Playbooks & Ghost Replies"]
+
+    WR --> DB[("SQLite WAL<br/>Memory, Tribal Brain & SLA Radar")]
     ACT --> DB
-    STT["Local faster-whisper + Silero VAD\n(Filler & Stutter Scrubber)"] --> LLM
-    DB --> TG["2-Way Telegram Bot\n(Voice Notes + Inline Approvals)"]
-    DB --> API["FastAPI REST + WebSocket"]
-    API --> APP["Flutter App\n(Android · Linux · Web · Jarvis Orb)"]
-    APP -->|"Voice"| STT
-    TG -->|"Voice"| STT
+
+    STT["Local faster-whisper & Silero VAD<br/>Filler & Stutter Scrubber"] --> LLM
+
+    DB --> TG["2-Way Telegram Bot<br/>Voice Notes & Inline Approvals"]
+    DB --> API["FastAPI REST & WebSockets"]
+    API --> APP["Flutter App<br/>Android, Linux, Web & Jarvis Orb"]
+
+    APP -->|Voice| STT
+    TG -->|Voice| STT
 ```
+
+1. **Ingest:** Polls Gmail on a serialized lock (every 45s) and optionally reads Google Calendar meetings.
+2. **Local Stage-0 Triage (0 LLM tokens):** Deterministic NOC parser separates `1 NOC Act now`, `2 NOC Watch`, and `3 NOC FYI`, runs blast/correlation/slow-bleed analytics, and extracts human replies inside automated threads.
+3. **Protected Free LLM & Local Voice:** Strips prompt injections and redacts PII locally before routing across your configured free LLM pool; voice notes from Android or Telegram transcribe 100% locally via `faster-whisper` + Silero VAD.
+4. **Delivery & Safety:** Persists atomic action locks in SQLite WAL and streams live updates to Telegram and the Flutter Android/Linux/Web app over FastAPI + WebSockets.
 
 ---
 
