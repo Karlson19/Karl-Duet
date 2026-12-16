@@ -319,18 +319,28 @@ class AppController extends ChangeNotifier {
                   notifications.showSignalAlert(
                     signalClass: 'noc_watch',
                     title: '[WATCH] $subj',
-                    body: 'From: $sender',
+                    body: (data['summary'] ?? 'From: $sender').toString(),
+                    messageId: mid,
                   );
                 }
               }
             } else if (type == 'followup_nudged') {
               final subj = (data['subject'] ?? '').toString();
               final rec = (data['recipient'] ?? 'VIP').toString();
-              liveEventBanner = '⏰ Follow-up due: $subj';
+              final isPersonalReminder = subj.startsWith('⏰') || rec.startsWith('Jarvis');
+              final isSlaWarning = subj.startsWith('🔥');
+              liveEventBanner = isPersonalReminder ? subj : '⏰ Follow-up due: $subj';
               if (pushNotificationsEnabled) {
                 notifications.showUrgentAlert(
-                  title: '⏰ Follow-Up Reminder ($rec)',
-                  body: 'You acked "$subj" earlier — send your real update!',
+                  title: isPersonalReminder
+                      ? 'Jarvis Reminder'
+                      : (isSlaWarning ? 'Boss SLA Alert ($rec)' : '⏰ Follow-Up Reminder ($rec)'),
+                  body: isPersonalReminder
+                      ? subj
+                      : (isSlaWarning
+                          ? '$subj — Open Karl Duet to send a 1-tap interim update.'
+                          : 'You acked "$subj" earlier — send your real update!'),
+                  subText: isPersonalReminder ? 'REMINDER' : (isSlaWarning ? 'SLA RISK' : 'FOLLOW-UP'),
                 );
               }
             }
