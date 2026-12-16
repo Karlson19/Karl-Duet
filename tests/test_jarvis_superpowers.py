@@ -152,12 +152,64 @@ class TestDeviceActionDetection:
         assert r_wa["device_action"] == {
             "type": "whatsapp_draft",
             "phone": "233551234567",
+            "contact": "",
             "text": "I am on my way",
+        }
+
+        r_wa_name = detect_device_action("WhatsApp Mom saying I just arrived")
+        assert r_wa_name is not None
+        assert r_wa_name["device_action"] == {
+            "type": "whatsapp_draft",
+            "phone": "",
+            "contact": "Mom",
+            "text": "I just arrived",
         }
 
         r_dial = detect_device_action("Call +233 55 123 4567")
         assert r_dial is not None
-        assert r_dial["device_action"] == {"type": "call_dial", "number": "+233551234567"}
+        assert r_dial["device_action"] == {
+            "type": "call_dial",
+            "number": "+233551234567",
+            "contact": "",
+            "direct": True,
+            "speaker": False,
+        }
+
+        r_dial_only = detect_device_action("Dial 055 123 4567")
+        assert r_dial_only is not None
+        assert r_dial_only["device_action"]["direct"] is False
+        assert r_dial_only["device_action"]["number"] == "0551234567"
+
+        r_place_name = detect_device_action("Place a call to Mom right now")
+        assert r_place_name is not None
+        assert r_place_name["device_action"] == {
+            "type": "call_dial",
+            "number": "",
+            "contact": "Mom",
+            "direct": True,
+            "speaker": False,
+        }
+
+        r_give = detect_device_action("Can you give Kwame Mensah a call on speaker?")
+        assert r_give is not None
+        assert r_give["device_action"] == {
+            "type": "call_dial",
+            "number": "",
+            "contact": "Kwame Mensah",
+            "direct": True,
+            "speaker": True,
+        }
+
+        r_boss = detect_device_action("Ring my boss please")
+        assert r_boss is not None
+        assert r_boss["device_action"]["contact"] == "boss"
+        assert r_boss["device_action"]["direct"] is True
+
+        # Negative guards: never hijack non-call phrases or work/NOC requests
+        assert detect_device_action("Call off the meeting") is None
+        assert detect_device_action("Call the API endpoint") is None
+        assert detect_device_action("Call me an Uber") is None
+        assert detect_device_action("Did my manager call about the server alert?") is None
 
         r_app = detect_device_action("Open Uber")
         assert r_app is not None
@@ -299,6 +351,15 @@ async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_
         # Spotify command works with ZERO LLM calls
         spot_resp = await pipeline.chat_with_agent("Play Sarkodie on Spotify")
         assert spot_resp["device_action"] == {"type": "spotify_play", "query": "Sarkodie"}
+
+        # Memory Vault phone fallback for calling a contact by name
+        await pipeline.chat_with_agent("Remember that Mom's number is 0551234567")
+        call_resp = await pipeline.chat_with_agent("Place a call to Mom")
+        assert call_resp["provider"] == "jarvis_device"
+        assert call_resp["device_action"]["type"] == "call_dial"
+        assert call_resp["device_action"]["contact"] == "Mom"
+        assert call_resp["device_action"]["direct"] is True
+        assert call_resp["device_action"]["fallback_number"] == "0551234567"
         assert len(calls) == 0
     finally:
         await db.close()

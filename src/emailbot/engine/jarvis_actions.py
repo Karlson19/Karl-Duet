@@ -272,33 +272,127 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
             f"Timer: {qty}{unit[0]}",
         )
 
-    # --- I. Pre-filled WhatsApp Message ---
+    # --- I. Pre-filled WhatsApp Message (by Phone Number OR Contact Name) ---
     m_wa = re.search(
-        r"\b(?:send\s+(?:a\s+)?whatsapp|whatsapp)\s+(?:message\s+)?to\s+([+\d][\d\s-]{6,16})\s+(?:saying|that|:)\s*(.+)$",
+        r"\b(?:send\s+(?:a\s+)?whatsapp|whatsapp)\s+(?:message\s+)?(?:to\s+)?([+\d][\d\s-]{6,16}|[A-Za-z][A-Za-z0-9 .'-]{1,36}?)\s+(?:saying|that|:)\s*(.+)$",
         raw,
         re.IGNORECASE,
     )
     if m_wa:
-        digits = re.sub(r"[^\d]", "", m_wa.group(1))
-        if digits.startswith("0") and len(digits) == 10:
-            digits = "233" + digits[1:]
+        target = _clean_tail(m_wa.group(1))
         msg_body = _clean_tail(m_wa.group(2))
-        if len(digits) >= 8 and msg_body:
-            return _resp(
-                f"Opening WhatsApp draft to +{digits}. Tap send when ready.",
-                {"type": "whatsapp_draft", "phone": digits, "text": msg_body},
-                "WhatsApp Draft",
-            )
+        if msg_body:
+            if re.fullmatch(r"[+\d][\d\s-]{6,16}", target):
+                digits = re.sub(r"[^\d]", "", target)
+                if digits.startswith("0") and len(digits) == 10:
+                    digits = "233" + digits[1:]
+                if len(digits) >= 8:
+                    return _resp(
+                        f"Opening WhatsApp draft to +{digits}. Tap send when ready.",
+                        {"type": "whatsapp_draft", "phone": digits, "contact": "", "text": msg_body},
+                        "WhatsApp Draft",
+                    )
+            else:
+                contact = re.sub(r"^(?:my\s+)", "", target, flags=re.IGNORECASE).strip()
+                if contact and len(contact.split()) <= 4:
+                    return _resp(
+                        f"Opening WhatsApp draft to {contact}. Tap send when ready.",
+                        {"type": "whatsapp_draft", "phone": "", "contact": contact, "text": msg_body},
+                        f"WhatsApp {contact}",
+                    )
 
-    # --- J. Phone Dialer (Pre-filled, Safe) ---
-    m_call = re.match(r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:call|dial)\s+([+\d][\d\s-]{6,16})[.?!]*$", raw, re.IGNORECASE)
-    if m_call:
-        num = re.sub(r"[^\d+]", "", m_call.group(1))
-        return _resp(
-            f"Opening your dialer with {num}.",
-            {"type": "call_dial", "number": num},
-            f"Dial {num}",
+    # --- J. Place a Phone Call (by Number OR Contact Name, Hands-Free!) ---
+    call_target = ""
+    is_dial_only = False
+    wants_speaker = bool(re.search(r"\b(?:on\s+)?speaker(?:phone)?\b", low))
+
+    m_give_call = re.match(
+        r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:i\s+(?:want|need)\s+to\s+)?"
+        r"give\s+(.+?)\s+a\s+(?:quick\s+)?(?:phone\s+)?call(?:\s+(?:now|right\s+now|please|on\s+speaker(?:phone)?))?[.?!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    m_call = re.match(
+        r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:i\s+(?:want|need)\s+to\s+)?"
+        r"(place\s+a\s+call\s+to|make\s+a\s+call\s+to|put\s+a\s+call\s+through\s+to|get\s+on\s+the\s+phone\s+with|"
+        r"call\s+up|call|dial|phone|ring)\s+(.+?)[.?!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_give_call:
+        call_target = _clean_tail(m_give_call.group(1))
+    elif m_call:
+        verb = (m_call.group(1) or "").lower().strip()
+        is_dial_only = verb == "dial"
+        call_target = _clean_tail(m_call.group(2))
+
+    if call_target:
+        # Strip trailing polite/modifier phrases like "for me", "right now", "on speaker", "mobile"
+        call_target = re.sub(
+            r"\s+(?:on\s+speaker(?:phone)?|on\s+(?:his|her|their)\s+(?:mobile|cell|phone)|"
+            r"(?:mobile|cell|phone)\s+number|mobile|cell|for\s+me|right\s+now|now|please|immediately|directly)+$",
+            "",
+            call_target,
+            flags=re.IGNORECASE,
+        ).strip()
+        call_target = _clean_tail(call_target)
+
+        # Case 1: Explicit phone number (e.g. "Place a call to 055 123 4567" or "Call +233551234567")
+        if re.fullmatch(r"[+\d][\d\s().-]{2,20}", call_target):
+            num = re.sub(r"[^\d+]", "", call_target)
+            if len(re.sub(r"[^\d]", "", num)) >= 3:
+                return _resp(
+                    f"Opening your dialer with {num}." if is_dial_only else f"Calling {num}.",
+                    {
+                        "type": "call_dial",
+                        "number": num,
+                        "contact": "",
+                        "direct": not is_dial_only,
+                        "speaker": wants_speaker,
+                    },
+                    f"{'Dial' if is_dial_only else 'Call'} {num}",
+                )
+
+        # Case 2: Contact name (e.g. "Place a call to Mom", "Call Eric Awudi", "Ring my boss")
+        target_low = call_target.lower()
+        first_word = target_low.split()[0] if target_low else ""
+        blocked_first = {
+            "me", "it", "that", "this", "them", "out", "off", "back", "for", "in",
+            "a", "an", "the", "my", "your", "our", "someone", "somebody",
+        }
+        # Allow "my boss", "my mom", "my dad", "my wife", "my brother", "my sister", "my manager"
+        stripped_my = re.sub(r"^my\s+", "", call_target, flags=re.IGNORECASE).strip()
+        is_relationship = target_low.startswith("my ") and len(stripped_my.split()) <= 2 and stripped_my.lower() in {
+            "boss", "manager", "lead", "mom", "mum", "mother", "dad", "father",
+            "wife", "husband", "bro", "brother", "sis", "sister", "girlfriend",
+            "boyfriend", "partner", "babe", "baby", "home", "office", "doctor", "pastor",
+        }
+        blocked_nouns = re.compile(
+            r"\b(?:email|mail|inbox|alert|alerts|server|report|draft|brief|briefing|"
+            r"webhook|endpoint|api|incident|ticket|function|method|meeting|standup|"
+            r"taxi|uber|bolt|cab|ride|food|pizza|jollof|waakye|alarm|timer|spotify|music|maps)\b",
+            re.IGNORECASE,
         )
+        effective_contact = stripped_my if is_relationship else call_target
+        if (
+            effective_contact
+            and len(effective_contact) <= 42
+            and len(effective_contact.split()) <= 4
+            and (is_relationship or first_word not in blocked_first)
+            and not blocked_nouns.search(effective_contact)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9 .'-]{1,41}", effective_contact)
+        ):
+            return _resp(
+                f"Placing a call to {effective_contact}." if not is_dial_only else f"Looking up {effective_contact} in your contacts.",
+                {
+                    "type": "call_dial",
+                    "number": "",
+                    "contact": effective_contact,
+                    "direct": not is_dial_only,
+                    "speaker": wants_speaker,
+                },
+                f"Call {effective_contact}",
+            )
 
     # --- K. Open Any Installed App ---
     m_open = re.match(r"^(?:hey\s+jarvis[,]?\s*)?(?:please\s+)?(?:open|launch|start)\s+([A-Za-z0-9][A-Za-z0-9 _.-]{1,30})[.?!]*$", raw, re.IGNORECASE)
@@ -315,6 +409,26 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
             )
 
     return None
+
+
+def lookup_memory_phone(memories: list[dict[str, Any]], contact_name: str) -> str:
+    """Find a saved phone number for `contact_name` inside Jarvis's Memory Vault, if present."""
+    needle = (contact_name or "").strip().lower()
+    if not needle:
+        return ""
+    tokens = [t for t in re.findall(r"[a-z0-9]+", needle) if len(t) >= 2]
+    if not tokens:
+        return ""
+    phone_re = re.compile(r"(\+?\d[\d\s().-]{7,17}\d)")
+    for mem in memories:
+        blob = f"{mem.get('subject_key', '')} {mem.get('content', '')}".lower()
+        if all(tok in blob for tok in tokens):
+            m = phone_re.search(str(mem.get("content") or ""))
+            if m:
+                clean = re.sub(r"[^\d+]", "", m.group(1))
+                if len(re.sub(r"[^\d]", "", clean)) >= 8:
+                    return clean
+    return ""
 
 
 # --- 2. Live FX, Ghana Cedis (GHS), Gold (XAUUSD) & Crypto Market Ticker (0 API Keys) ---

@@ -527,7 +527,8 @@ class AppController extends ChangeNotifier {
       if (rawDeviceAction is Map && rawDeviceAction.isNotEmpty) {
         deviceAction = rawDeviceAction.map((k, v) => MapEntry(k.toString(), v));
       }
-      final turn = ChatTurn(
+      var effectiveAnswer = answerText;
+      var turn = ChatTurn(
         role: 'assistant',
         text: answerText,
         highlights: highlights,
@@ -537,13 +538,33 @@ class AppController extends ChangeNotifier {
         providerTag: prov.isNotEmpty ? '$prov${ms != null ? ' · ${ms}ms' : ''}' : '',
       );
       chatTurns.add(turn);
-      if (speak) NativeBridge.speak(answerText);
       if (deviceAction != null) {
         final execRes = await NativeBridge.executeDeviceAction(deviceAction);
-        turn.actionExecuted = execRes['ok'] == true;
-        turn.deviceActionStatus = (execRes['message'] ?? '').toString();
+        final ok = execRes['ok'] == true;
+        final statusMsg = (execRes['message'] ?? '').toString().trim();
+        final spokenOverride = (execRes['spoken'] ?? '').toString().trim();
+        turn.actionExecuted = ok;
+        turn.deviceActionStatus = statusMsg;
+        if (execRes['override_answer'] == true && statusMsg.isNotEmpty) {
+          effectiveAnswer = statusMsg;
+          turn = ChatTurn(
+            role: 'assistant',
+            text: effectiveAnswer,
+            highlights: highlights,
+            suggestedAction: turn.suggestedAction,
+            suggestedActionLabel: turn.suggestedActionLabel,
+            deviceAction: deviceAction,
+            providerTag: turn.providerTag,
+            actionExecuted: ok,
+            deviceActionStatus: statusMsg,
+          );
+          chatTurns[chatTurns.length - 1] = turn;
+        } else if (spokenOverride.isNotEmpty) {
+          effectiveAnswer = spokenOverride;
+        }
       }
-      return answerText;
+      if (speak) NativeBridge.speak(effectiveAnswer);
+      return effectiveAnswer;
     } catch (e) {
       chatTurns.add(
         ChatTurn(
@@ -1080,8 +1101,12 @@ class AppController extends ChangeNotifier {
         jarvisSubtitle = replyToSpeak;
         notifyListeners();
         await _jarvisSay(replyToSpeak);
-        final lastAction = chatTurns.isNotEmpty ? chatTurns.last.deviceAction : null;
-        if (lastAction != null && _deviceActionLeavesApp(lastAction)) {
+        final lastTurn = chatTurns.isNotEmpty ? chatTurns.last : null;
+        final lastAction = lastTurn?.deviceAction;
+        if (lastTurn != null &&
+            lastTurn.actionExecuted &&
+            lastAction != null &&
+            _deviceActionLeavesApp(lastAction)) {
           break;
         }
       }

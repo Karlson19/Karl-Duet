@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.AlarmClock
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -25,6 +26,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.telecom.TelecomManager
 import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -45,6 +47,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
     private val channelName = "karl_duet/native"
     private val micPermReqCode = 4401
+    private val callPermReqCode = 4402
+    private var pendingDeviceAction: Map<String, Any?>? = null
 
     private var methodChannel: MethodChannel? = null
     private var recorder: MediaRecorder? = null
@@ -430,7 +434,10 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun executeDeviceActionInternal(action: Map<String, Any?>): Map<String, Any> {
+    private fun executeDeviceActionInternal(
+        action: Map<String, Any?>,
+        allowPermissionPrompt: Boolean = true
+    ): Map<String, Any> {
         val type = (action["type"] ?: "").toString().trim().lowercase(Locale.US)
         return try {
             when (type) {
@@ -455,16 +462,28 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     (action["label"] ?: "Karl Duet Timer").toString().trim()
                 )
                 "flashlight" -> handleFlashlight(action["on"] == true)
-                "whatsapp_draft" -> handleWhatsAppDraft(
-                    (action["phone"] ?: "").toString().trim(),
-                    (action["text"] ?: "").toString().trim()
-                )
-                "call_dial" -> handleCallDial((action["number"] ?: "").toString().trim())
+                "whatsapp_draft" -> handleWhatsAppDraft(action, allowPermissionPrompt)
+                "call_dial" -> handleCallDial(action, allowPermissionPrompt)
                 "open_app" -> handleOpenApp((action["app"] ?: "").toString().trim())
                 else -> mapOf("ok" to false, "message" to "Unknown device action: $type")
             }
         } catch (e: Exception) {
             mapOf("ok" to false, "message" to "Action failed: ${e.message ?: type}")
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == callPermReqCode) {
+            val pending = pendingDeviceAction ?: return
+            pendingDeviceAction = null
+            mainHandler.post {
+                executeDeviceActionInternal(pending, allowPermissionPrompt = false)
+            }
         }
     }
 
@@ -679,9 +698,156 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         return mapOf("ok" to true, "message" to if (turnOn) "Flashlight ON." else "Flashlight OFF.")
     }
 
-    private fun handleWhatsAppDraft(phone: String, text: String): Map<String, Any> {
-        val digits = phone.replace(Regex("[^\\d]"), "")
-        if (digits.length < 8) return mapOf("ok" to false, "message" to "Invalid phone number.")
+    private data class ContactMatch(val name: String, val number: String, val score: Int)
+
+    private fun lookupPhoneContacts(queries: List<String>): List<ContactMatch> {
+        val cleanQueries = queries.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+        if (cleanQueries.isEmpty()) return emptyList()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptyList()
+        }
+
+        val bestByContact = linkedMapOf<String, ContactMatch>()
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY,
+            ContactsContract.CommonDataKinds.Phone.TYPE
+        )
+
+        try {
+            contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val priIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY)
+                val typeIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
+
+                while (cursor.moveToNext()) {
+                    val displayName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)?.trim() ?: continue
+                    val rawNum = (if (numIdx >= 0) cursor.getString(numIdx) else null)?.trim() ?: continue
+                    val cleanNum = rawNum.replace(Regex("[^\\d+]"), "")
+                    if (cleanNum.replace("+", "").length < 3) continue
+
+                    val nameLow = displayName.lowercase(Locale.US)
+                    val nameWords = nameLow.split(Regex("[\\s._-]+")).filter { it.isNotEmpty() }
+                    var bestScore = 0
+                    for (q in cleanQueries) {
+                        val qWords = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        val s = when {
+                            nameLow == q -> 100
+                            nameLow.startsWith("$q ") || nameLow.startsWith(q) -> 88
+                            qWords.size == 1 && nameWords.any { it == qWords[0] } -> 82
+                            qWords.all { qw -> nameWords.any { it.startsWith(qw) } } -> 76
+                            nameLow.contains(q) -> 60
+                            else -> 0
+                        }
+                        if (s > bestScore) bestScore = s
+                    }
+                    if (bestScore <= 0) continue
+
+                    val isPrimary = priIdx >= 0 && cursor.getInt(priIdx) != 0
+                    val isMobile = typeIdx >= 0 && cursor.getInt(typeIdx) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    val totalScore = bestScore + (if (isPrimary) 5 else 0) + (if (isMobile) 2 else 0)
+                    val key = nameLow
+                    val existing = bestByContact[key]
+                    if (existing == null || totalScore > existing.score) {
+                        bestByContact[key] = ContactMatch(displayName, cleanNum, totalScore)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        val sorted = bestByContact.values.sortedByDescending { it.score }
+        if (sorted.size <= 1) return sorted
+        // If top match is strictly stronger than runner-up (e.g. exact match vs partial), pick it unambiguously
+        if (sorted[0].score - sorted[1].score >= 10) {
+            return listOf(sorted[0])
+        }
+        return sorted.take(4)
+    }
+
+    private fun extractContactAliases(action: Map<String, Any?>, primary: String): List<String> {
+        val out = mutableListOf<String>()
+        val rawAliases = action["contact_aliases"]
+        if (rawAliases is List<*>) {
+            for (item in rawAliases) {
+                val s = item?.toString()?.trim() ?: ""
+                if (s.isNotEmpty()) out.add(s)
+            }
+        }
+        if (primary.isNotEmpty() && !out.any { it.equals(primary, ignoreCase = true) }) {
+            out.add(primary)
+        }
+        return out
+    }
+
+    private fun handleWhatsAppDraft(action: Map<String, Any?>, allowPermissionPrompt: Boolean): Map<String, Any> {
+        var phone = (action["phone"] ?: "").toString().trim()
+        val contact = (action["contact"] ?: "").toString().trim()
+        val fallbackNum = (action["fallback_number"] ?: "").toString().trim()
+        val text = (action["text"] ?: "").toString().trim()
+        var resolvedName = contact
+
+        if (phone.isEmpty() && contact.isNotEmpty()) {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                if (fallbackNum.isNotEmpty()) {
+                    phone = fallbackNum
+                } else if (allowPermissionPrompt) {
+                    pendingDeviceAction = action
+                    ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CONTACTS), callPermReqCode)
+                    return mapOf(
+                        "ok" to true,
+                        "override_answer" to true,
+                        "message" to "Tap Allow for Contacts access so I can open WhatsApp for $contact."
+                    )
+                } else {
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "Contacts permission is needed to find $contact on WhatsApp."
+                    )
+                }
+            } else {
+                val matches = lookupPhoneContacts(extractContactAliases(action, contact))
+                if (matches.size == 1) {
+                    resolvedName = matches[0].name
+                    phone = matches[0].number
+                } else if (matches.size > 1) {
+                    val names = matches.joinToString(", ") { it.name }
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "I found multiple contacts for $contact: $names. Say the full name to message."
+                    )
+                } else if (fallbackNum.isNotEmpty()) {
+                    phone = fallbackNum
+                } else {
+                    return mapOf(
+                        "ok" to false,
+                        "override_answer" to true,
+                        "message" to "I couldn't find $contact in your phone contacts."
+                    )
+                }
+            }
+        }
+
+        var digits = phone.replace(Regex("[^\\d]"), "")
+        if (digits.startsWith("0") && digits.length == 10) {
+            digits = "233" + digits.substring(1)
+        }
+        if (digits.length < 8) return mapOf("ok" to false, "override_answer" to true, "message" to "Invalid phone number.")
         val url = "https://wa.me/$digits?text=${Uri.encode(text)}"
         val pkg = when {
             isAppInstalled("com.whatsapp") -> "com.whatsapp"
@@ -689,20 +855,157 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             else -> null
         }
         val ok = launchUrl(url, preferredPackage = pkg)
-        return mapOf("ok" to ok, "message" to if (ok) "Opened WhatsApp draft." else "Could not open WhatsApp.")
+        val label = if (resolvedName.isNotEmpty()) resolvedName else "+$digits"
+        return mapOf(
+            "ok" to ok,
+            "message" to if (ok) "Opened WhatsApp draft to $label." else "Could not open WhatsApp."
+        )
     }
 
-    private fun handleCallDial(number: String): Map<String, Any> {
+    private fun placePhoneCall(
+        number: String,
+        displayName: String?,
+        direct: Boolean,
+        speaker: Boolean,
+        allowPermissionPrompt: Boolean,
+        originalAction: Map<String, Any?>
+    ): Map<String, Any> {
         val clean = number.replace(Regex("[^\\d+]"), "")
-        if (clean.length < 3) return mapOf("ok" to false, "message" to "Invalid phone number.")
+        if (clean.replace("+", "").length < 3) {
+            return mapOf("ok" to false, "override_answer" to true, "message" to "Invalid phone number.")
+        }
+        val label = if (!displayName.isNullOrBlank()) displayName else clean
+
+        if (direct) {
+            val hasCallPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasCallPerm) {
+                return try {
+                    val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$clean")).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (speaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            putExtra(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+                        }
+                    }
+                    startActivity(callIntent)
+                    mapOf(
+                        "ok" to true,
+                        "message" to "Calling $label ($clean).",
+                        "spoken" to "Calling $label."
+                    )
+                } catch (_: Exception) {
+                    openDialerFallback(clean, label)
+                }
+            } else if (allowPermissionPrompt) {
+                pendingDeviceAction = HashMap(originalAction).apply {
+                    put("number", clean)
+                    if (!displayName.isNullOrBlank()) put("contact", displayName)
+                }
+                val perms = mutableListOf(Manifest.permission.CALL_PHONE)
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    perms.add(Manifest.permission.READ_CONTACTS)
+                }
+                ActivityCompat.requestPermissions(this, perms.toTypedArray(), callPermReqCode)
+                return mapOf(
+                    "ok" to true,
+                    "override_answer" to true,
+                    "message" to "Tap Allow on the Phone permission prompt and I will call $label immediately."
+                )
+            }
+            // User declined direct CALL_PHONE -> fall back cleanly to pre-filled dialer
+            return openDialerFallback(clean, label)
+        }
+        return openDialerFallback(clean, label)
+    }
+
+    private fun openDialerFallback(cleanNumber: String, label: String): Map<String, Any> {
         return try {
-            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean")).apply {
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$cleanNumber")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
-            mapOf("ok" to true, "message" to "Opened dialer for $clean.")
+            mapOf("ok" to true, "message" to "Opened dialer for $label ($cleanNumber).")
         } catch (e: Exception) {
-            mapOf("ok" to false, "message" to "Could not open dialer: ${e.message}")
+            mapOf("ok" to false, "override_answer" to true, "message" to "Could not open dialer: ${e.message}")
+        }
+    }
+
+    private fun handleCallDial(action: Map<String, Any?>, allowPermissionPrompt: Boolean): Map<String, Any> {
+        val explicitNum = (action["number"] ?: "").toString().trim()
+        val contact = (action["contact"] ?: "").toString().trim()
+        val fallbackNum = (action["fallback_number"] ?: "").toString().trim()
+        val direct = action["direct"] != false
+        val speaker = action["speaker"] == true
+
+        if (explicitNum.isNotEmpty()) {
+            return placePhoneCall(explicitNum, contact.ifEmpty { null }, direct, speaker, allowPermissionPrompt, action)
+        }
+
+        if (contact.isEmpty()) {
+            return mapOf("ok" to false, "override_answer" to true, "message" to "Who would you like me to call?")
+        }
+
+        val hasContactsPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasContactsPerm) {
+            if (fallbackNum.isNotEmpty()) {
+                return placePhoneCall(fallbackNum, contact, direct, speaker, allowPermissionPrompt, action)
+            }
+            if (allowPermissionPrompt) {
+                pendingDeviceAction = action
+                val perms = mutableListOf(Manifest.permission.READ_CONTACTS)
+                if (direct && ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    perms.add(Manifest.permission.CALL_PHONE)
+                }
+                ActivityCompat.requestPermissions(this, perms.toTypedArray(), callPermReqCode)
+                return mapOf(
+                    "ok" to true,
+                    "override_answer" to true,
+                    "message" to "Tap Allow for Contacts and Phone access so I can call $contact right away."
+                )
+            }
+            return mapOf(
+                "ok" to false,
+                "override_answer" to true,
+                "message" to "Contacts permission is needed to call $contact by name. Allow it in App Settings or say the phone number."
+            )
+        }
+
+        val matches = lookupPhoneContacts(extractContactAliases(action, contact))
+        return when {
+            matches.size == 1 -> placePhoneCall(
+                matches[0].number,
+                matches[0].name,
+                direct,
+                speaker,
+                allowPermissionPrompt,
+                action
+            )
+            matches.size > 1 -> {
+                val names = matches.joinToString(", ") { it.name }
+                mapOf(
+                    "ok" to false,
+                    "override_answer" to true,
+                    "message" to "I found ${matches.size} contacts matching $contact: $names. Say the full name to place the call."
+                )
+            }
+            fallbackNum.isNotEmpty() -> placePhoneCall(
+                fallbackNum,
+                contact,
+                direct,
+                speaker,
+                allowPermissionPrompt,
+                action
+            )
+            else -> mapOf(
+                "ok" to false,
+                "override_answer" to true,
+                "message" to "I couldn't find $contact in your phone contacts. Try saying their full name or phone number."
+            )
         }
     }
 

@@ -141,6 +141,39 @@ void main() {
     expect(spoken, contains('Opening Google Maps directions to East Legon.'));
   });
 
+  test('contact disambiguation overrides assistant answer and speaks clarifying question', () async {
+    nextChatResponse = {
+      'answer': 'Placing a call to John.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Call John',
+      'highlights': ['Call John'],
+      'device_action': {
+        'type': 'call_dial',
+        'contact': 'John',
+        'number': '',
+        'direct': true,
+        'speaker': false,
+      },
+      'provider': 'jarvis_device',
+      'latency_ms': 1,
+    };
+    NativeBridge.debugDeviceActionHandler = (action) async {
+      expect(action['type'], 'call_dial');
+      expect(action['contact'], 'John');
+      return {
+        'ok': false,
+        'override_answer': true,
+        'message': 'I found 2 contacts matching John: John Mensah, John Osei. Say the full name to place the call.',
+      };
+    };
+
+    final c = makeController();
+    final ans = await c.sendChatMessage('Place a call to John', speakReply: true);
+    expect(ans, contains('John Mensah, John Osei'));
+    expect(c.chatTurns.last.text, contains('John Mensah, John Osei'));
+    expect(c.chatTurns.last.actionExecuted, isFalse);
+  });
+
   testWidgets('DuetScreen renders device action badge and re-run button cleanly at 360dp',
       (tester) async {
     tester.view.physicalSize = const Size(360, 760);

@@ -46,6 +46,7 @@ from emailbot.engine.jarvis_actions import (
     detect_device_action,
     is_market_query,
     is_web_search_query,
+    lookup_memory_phone,
 )
 from emailbot.engine.jarvis_tools import (
     answer_ghana_news,
@@ -1337,6 +1338,26 @@ class EmailPipeline:
 
         dev_res = detect_device_action(clean_msg, food_app_hint=food_hint)
         if dev_res is not None:
+            action = dev_res.get("device_action")
+            if isinstance(action, dict) and action.get("type") in {"call_dial", "whatsapp_draft"}:
+                contact = str(action.get("contact") or "").strip()
+                has_num = bool(str(action.get("number") or action.get("phone") or "").strip())
+                if contact and not has_num:
+                    aliases: list[str] = [contact]
+                    if contact.lower() in {"boss", "manager", "lead"} and self.rules.vip_senders:
+                        vip_name = (self.rules.vip_senders[0].name or "").strip()
+                        if vip_name and vip_name.lower() not in {"boss", "vip", "manager"}:
+                            aliases.insert(0, vip_name)
+                            action["contact_aliases"] = aliases
+                    try:
+                        mems = await self.db.list_memories(limit=50)
+                        for alias in aliases:
+                            mem_phone = lookup_memory_phone(mems, alias)
+                            if mem_phone:
+                                action["fallback_number"] = mem_phone
+                                break
+                    except Exception:
+                        pass
             return dev_res
 
         if is_market_query(clean_msg):
