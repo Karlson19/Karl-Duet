@@ -544,9 +544,11 @@ class ChatTurn {
   final List<String> highlights;
   final String suggestedAction;
   final String suggestedActionLabel;
+  final Map<String, dynamic>? deviceAction;
   final String providerTag;
   final DateTime timestamp;
   bool actionExecuted;
+  String deviceActionStatus;
 
   ChatTurn({
     required this.role,
@@ -554,9 +556,11 @@ class ChatTurn {
     this.highlights = const [],
     this.suggestedAction = 'none',
     this.suggestedActionLabel = '',
+    this.deviceAction,
     this.providerTag = '',
     DateTime? timestamp,
     this.actionExecuted = false,
+    this.deviceActionStatus = '',
   }) : timestamp = timestamp ?? DateTime.now();
 
   Map<String, String> toHistoryJson() => {'role': role, 'text': text};

@@ -1,0 +1,193 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:emailbot_app/screens/duet_screen.dart';
+import 'package:emailbot_app/services/native_bridge.dart';
+import 'package:emailbot_app/state/app_controller.dart';
+import 'package:emailbot_app/theme/ops_theme.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('karl_duet/native');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  late HttpServer server;
+  late List<MethodCall> nativeCalls;
+  late Map<String, dynamic> nextChatResponse;
+  HttpOverrides? prevHttpOverrides;
+
+  Future<void> fromNative(String method, [Object? args]) async {
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
+      (_) {},
+    );
+  }
+
+  Future<void> settle() async {
+    for (var i = 0; i < 40; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+  }
+
+  setUp(() async {
+    prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    NativeBridge.debugDeviceActionHandler = null;
+    nativeCalls = [];
+    nextChatResponse = {
+      'answer': 'Playing Afrobeats on Spotify.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Spotify: Afrobeats',
+      'highlights': ['Spotify: Afrobeats'],
+      'device_action': {'type': 'spotify_play', 'query': 'Afrobeats'},
+      'provider': 'jarvis_device',
+      'model': 'android-intent',
+      'latency_ms': 1,
+    };
+
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      await req.drain<void>();
+      req.response.statusCode = 200;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode(nextChatResponse));
+      await req.response.close();
+    });
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      nativeCalls.add(call);
+      if (call.method == 'speak') {
+        final id = (call.arguments as Map)['utteranceId'];
+        scheduleMicrotask(() => fromNative('onTtsDone', id));
+        return true;
+      }
+      if (call.method == 'executeDeviceAction') {
+        final args = (call.arguments as Map).cast<String, dynamic>();
+        return {'ok': true, 'message': 'Executed ${args['type']}'};
+      }
+      return true;
+    });
+  });
+
+  tearDown(() async {
+    NativeBridge.debugDeviceActionHandler = null;
+    messenger.setMockMethodCallHandler(channel, null);
+    debugDefaultTargetPlatformOverride = null;
+    await server.close(force: true);
+    HttpOverrides.global = prevHttpOverrides;
+  });
+
+  AppController makeController() {
+    final c = AppController();
+    c.api.baseUrl = 'http://127.0.0.1:${server.port}';
+    c.api.authToken = 'test-token';
+    addTearDown(c.dispose);
+    return c;
+  }
+
+  test('sendChatMessage automatically executes device_action on Android', () async {
+    final c = makeController();
+    final ans = await c.sendChatMessage('Play Afrobeats on Spotify');
+    expect(ans, 'Playing Afrobeats on Spotify.');
+
+    final execCalls = nativeCalls.where((m) => m.method == 'executeDeviceAction').toList();
+    expect(execCalls, hasLength(1));
+    expect((execCalls.first.arguments as Map)['type'], 'spotify_play');
+    expect((execCalls.first.arguments as Map)['query'], 'Afrobeats');
+
+    final lastTurn = c.chatTurns.last;
+    expect(lastTurn.deviceAction?['type'], 'spotify_play');
+    expect(lastTurn.actionExecuted, isTrue);
+    expect(lastTurn.deviceActionStatus, 'Executed spotify_play');
+  });
+
+  test('Hey Jarvis wake-word runs Google Maps device action and speaks confirmation', () async {
+    nextChatResponse = {
+      'answer': 'Opening Google Maps directions to East Legon.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Maps: East Legon',
+      'highlights': ['Maps: East Legon'],
+      'device_action': {
+        'type': 'maps_navigate',
+        'destination': 'East Legon',
+        'mode': 'driving',
+      },
+      'provider': 'jarvis_device',
+      'latency_ms': 1,
+    };
+    final c = makeController();
+    await c.toggleWakeWord(true);
+    nativeCalls.clear();
+
+    await fromNative('onWakeWordHeard', 'Hey Jarvis show me directions to East Legon');
+    await settle();
+
+    final execCalls = nativeCalls.where((m) => m.method == 'executeDeviceAction').toList();
+    expect(execCalls, hasLength(1));
+    expect((execCalls.first.arguments as Map)['type'], 'maps_navigate');
+    expect((execCalls.first.arguments as Map)['destination'], 'East Legon');
+
+    final spoken = nativeCalls
+        .where((m) => m.method == 'speak')
+        .map((m) => (m.arguments as Map)['text'])
+        .toList();
+    expect(spoken, contains('Opening Google Maps directions to East Legon.'));
+  });
+
+  testWidgets('DuetScreen renders device action badge and re-run button cleanly at 360dp',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final c = makeController();
+    final reruns = <Map<String, dynamic>>[];
+    NativeBridge.debugDeviceActionHandler = (action) async {
+      reruns.add(action);
+      return {'ok': true, 'message': 'Opened Bolt Food.'};
+    };
+
+    nextChatResponse = {
+      'answer': 'Opening Bolt Food to order chicken jollof.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Order: chicken jollof',
+      'highlights': ['Order: chicken jollof'],
+      'device_action': {
+        'type': 'order_food',
+        'query': 'chicken jollof',
+        'app': 'bolt_food',
+      },
+      'provider': 'jarvis_device',
+      'latency_ms': 1,
+    };
+
+    await tester.runAsync(() async {
+      await c.sendChatMessage('Order chicken jollof on Bolt Food');
+    });
+    expect(reruns, hasLength(1));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: OpsTheme.dark(),
+        home: Scaffold(body: DuetScreen(controller: c)),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.text('HANDS EXECUTED'), findsOneWidget);
+    expect(find.text('Order: chicken jollof'), findsWidgets);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Order: chicken jollof'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(reruns, hasLength(2));
+    debugDefaultTargetPlatformOverride = null;
+  });
+}

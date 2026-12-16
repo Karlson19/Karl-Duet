@@ -215,4 +215,28 @@ class NativeBridge {
       return 0;
     }
   }
+
+  /// Optional test hook so widget/unit tests can assert native device actions without Android.
+  @visibleForTesting
+  static Future<Map<String, dynamic>> Function(Map<String, dynamic> action)? debugDeviceActionHandler;
+
+  /// Execute an Iron Man Jarvis native Android device action (Spotify, Maps, Food, Alarm, Flashlight, Open App).
+  static Future<Map<String, dynamic>> executeDeviceAction(Map<String, dynamic> action) async {
+    final override = debugDeviceActionHandler;
+    if (override != null) {
+      return await override(action);
+    }
+    if (!isAndroid) {
+      return const {'ok': false, 'message': 'Device actions run natively on Android.'};
+    }
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('executeDeviceAction', action);
+      if (raw is Map) {
+        return raw.map((k, v) => MapEntry(k.toString(), v));
+      }
+      return const {'ok': false, 'message': 'No response from Android.'};
+    } catch (e) {
+      return {'ok': false, 'message': 'Device action error: $e'};
+    }
+  }
 }

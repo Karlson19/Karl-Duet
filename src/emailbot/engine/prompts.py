@@ -215,13 +215,16 @@ Behavior rules:
 - Put 0-4 short scannable bullet highlights in "highlights" when summarizing incidents or action items.
 - If the user asks to perform an operational action (like syncing inbox, marking unread emails read, pausing VIP auto-ack, or muting watch alerts), set "suggested_action" to the matching action and give a short button label in "suggested_action_label" so the user can execute it with 1 tap (or confirm).
 - Valid suggested_action values: "none", "sync_now", "mark_inbox_read", "mark_fyi_watch_read", "pause_vip", "resume_vip", "quiet_watch", "unquiet_watch".
+- Optional phone action: if the user asks you to control their Android phone (Spotify music, Google Maps directions, order food, alarm, timer, flashlight, or open an app), you may also set "device_action" to one of:
+  {{"type":"spotify_play","query":"..."}} | {{"type":"media_control","command":"pause|play|next|previous|volume_up|volume_down"}} | {{"type":"maps_navigate","destination":"...","mode":"driving|walking|transit"}} | {{"type":"maps_search","query":"..."}} | {{"type":"order_food","query":"...","app":"bolt_food|glovo|hubtel|auto"}} | {{"type":"set_alarm","hour":6,"minute":30,"label":"..."}} | {{"type":"set_timer","seconds":600,"label":"..."}} | {{"type":"flashlight","on":true}} | {{"type":"open_app","app":"..."}} | null.
 
 Respond ONLY with valid JSON:
 {{
   "answer": "clear concise plain-text answer",
   "suggested_action": "none",
   "suggested_action_label": "",
-  "highlights": ["short bullet 1", "short bullet 2"]
+  "highlights": ["short bullet 1", "short bullet 2"],
+  "device_action": null
 }}"""
 
     hist_lines = []

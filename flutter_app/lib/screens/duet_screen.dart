@@ -24,12 +24,12 @@ class _DuetScreenState extends State<DuetScreen> {
   final _scrollCtrl = ScrollController();
 
   static const _quickPrompts = [
-    'What is the trending news in Ghana right now?',
-    'Is it gonna rain in Accra today?',
-    'What is the time right now?',
-    'Plan my schedule for tomorrow',
+    'Play Afrobeats on Spotify',
+    'Show me directions to East Legon',
+    'Order chicken jollof on Bolt Food',
+    'What is the USD to GHS exchange rate right now?',
+    'What is on my calendar this week?',
     'Give me a sharp briefing of today\'s NOC alerts & emails',
-    'Did Eric or any VIP email me today?',
   ];
 
   @override
@@ -70,6 +70,14 @@ class _DuetScreenState extends State<DuetScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
       }
+    }
+  }
+
+  Future<void> _runDeviceAction(ChatTurn turn) async {
+    HapticFeedback.mediumImpact();
+    final msg = await widget.controller.executeDeviceActionForTurn(turn);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     }
   }
 
@@ -243,7 +251,7 @@ class _DuetScreenState extends State<DuetScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Live visibility across your NOC alerts, VIP boss threads, follow-ups, and Gmail actions.',
+                      'NOC alerts, VIP guard, Google Calendar, Spotify, Maps, food delivery, live FX & web search.',
                       textAlign: TextAlign.center,
                       style: theme.textTheme.bodySmall,
                     ),
@@ -303,6 +311,7 @@ class _DuetScreenState extends State<DuetScreen> {
                           : _EditorialAssistantReply(
                               turn: t,
                               onRunAction: () => _runSuggestedAction(t),
+                              onRunDeviceAction: () => _runDeviceAction(t),
                               onSpeak: () => c.speakText(t.text),
                             ),
                     );
@@ -448,11 +457,13 @@ class _UserMessage extends StatelessWidget {
 class _EditorialAssistantReply extends StatelessWidget {
   final ChatTurn turn;
   final VoidCallback onRunAction;
+  final VoidCallback onRunDeviceAction;
   final VoidCallback onSpeak;
 
   const _EditorialAssistantReply({
     required this.turn,
     required this.onRunAction,
+    required this.onRunDeviceAction,
     required this.onSpeak,
   });
 
@@ -472,16 +483,20 @@ class _EditorialAssistantReply extends StatelessWidget {
             ),
             if (turn.providerTag.isNotEmpty) ...[
               const SizedBox(width: 8),
-              Text(
-                turn.providerTag,
-                style: const TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 10,
-                  color: OpsColors.fyi,
+              Expanded(
+                child: Text(
+                  turn.providerTag,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10,
+                    color: OpsColors.fyi,
+                  ),
                 ),
               ),
-            ],
-            const Spacer(),
+            ] else
+              const Spacer(),
             IconButton(
               tooltip: 'Read aloud',
               visualDensity: VisualDensity.compact,
@@ -508,12 +523,48 @@ class _EditorialAssistantReply extends StatelessWidget {
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('— ',
+                        const Text('• ',
                             style: TextStyle(color: OpsColors.accent, fontWeight: FontWeight.w700)),
                         Expanded(child: Text(h, style: theme.textTheme.bodyMedium)),
                       ],
                     ),
                   ),
+              ],
+              if (turn.deviceAction != null) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    SignalBadge(
+                      label: turn.actionExecuted
+                          ? 'HANDS EXECUTED'
+                          : (NativeBridge.isAndroid ? 'DEVICE ACTION' : 'ANDROID HANDS'),
+                      color: turn.actionExecuted ? OpsColors.healthy : OpsColors.accent,
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      ),
+                      onPressed: onRunDeviceAction,
+                      icon: const Icon(Icons.play_arrow_rounded, size: 15, color: OpsColors.accent),
+                      label: Text(
+                        turn.suggestedActionLabel.isNotEmpty
+                            ? turn.suggestedActionLabel
+                            : 'Run again',
+                      ),
+                    ),
+                  ],
+                ),
+                if (turn.deviceActionStatus.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  Text(
+                    turn.deviceActionStatus,
+                    style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+                  ),
+                ],
               ],
               if (turn.suggestedAction != 'none') ...[
                 const SizedBox(height: 12),

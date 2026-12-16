@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <application
         android:label="Karl Duet"
@@ -75,5 +76,37 @@
         <intent>
             <action android:name="android.speech.RecognitionService"/>
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LAUNCHER"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="https"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="geo"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="google.navigation"/>
+        </intent>
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH"/>
+        </intent>
+        <package android:name="com.spotify.music"/>
+        <package android:name="com.google.android.apps.maps"/>
+        <package android:name="com.bolt.deliveryclient"/>
+        <package android:name="com.glovo"/>
+        <package android:name="com.hubtel.app"/>
+        <package android:name="com.chowdeck.customer"/>
+        <package android:name="com.ubercab.eats"/>
+        <package android:name="ee.mtakso.client"/>
+        <package android:name="com.ubercab"/>
+        <package android:name="com.whatsapp"/>
+        <package android:name="com.whatsapp.w4b"/>
+        <package android:name="com.google.android.youtube"/>
+        <package android:name="com.google.android.apps.youtube.music"/>
     </queries>
 </manifest>

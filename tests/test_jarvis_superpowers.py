@@ -1,0 +1,304 @@
+"""Unit & integration tests for Iron Man Jarvis Superpowers:
+Native Android Device Actions, Live FX/GHS/Gold/Crypto, and Live Web Search.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+from emailbot.config import load_rules
+from emailbot.db import Database
+from emailbot.engine.jarvis_actions import (
+    answer_live_market,
+    answer_web_search,
+    detect_device_action,
+    is_market_query,
+    is_web_search_query,
+)
+from emailbot.engine.pipeline import EmailPipeline
+from emailbot.llm.router import FreeLLMRouter
+from tests.test_pipeline import FakeApprovals, FakeMailProvider, _build_settings, _mock_llm_factory
+
+
+class TestDeviceActionDetection:
+    def test_spotify_and_guards(self) -> None:
+        r1 = detect_device_action("Play Burna Boy on Spotify")
+        assert r1 is not None
+        assert r1["device_action"] == {"type": "spotify_play", "query": "Burna Boy"}
+
+        r2 = detect_device_action("Put on some Afrobeats")
+        assert r2 is not None
+        assert r2["device_action"] == {"type": "spotify_play", "query": "Afrobeats"}
+
+        r3 = detect_device_action("Play Spotify")
+        assert r3 is not None
+        assert r3["device_action"] == {"type": "open_app", "app": "spotify"}
+
+        # Must NOT hijack Karl Duet audio briefing commands
+        assert detect_device_action("Play my morning briefing") is None
+        assert detect_device_action("Play audio brief") is None
+
+    def test_media_controls(self) -> None:
+        assert detect_device_action("Pause the music")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "pause",
+        }
+        assert detect_device_action("Resume Spotify")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "play",
+        }
+        assert detect_device_action("Next song")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "next",
+        }
+        assert detect_device_action("Previous track")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "previous",
+        }
+        assert detect_device_action("Turn up the volume")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "volume_up",
+        }
+        assert detect_device_action("Turn down the sound")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "volume_down",
+        }
+        assert detect_device_action("Mute media")["device_action"] == {  # type: ignore[index]
+            "type": "media_control",
+            "command": "mute",
+        }
+
+    def test_maps_navigation_and_nearby_search(self) -> None:
+        r_drive = detect_device_action("Show me directions to East Legon")
+        assert r_drive is not None
+        assert r_drive["device_action"] == {
+            "type": "maps_navigate",
+            "destination": "East Legon",
+            "mode": "driving",
+        }
+
+        r_walk = detect_device_action("Walk to Kotoka Airport")
+        assert r_walk is not None
+        assert r_walk["device_action"]["mode"] == "walking"
+        assert r_walk["device_action"]["destination"] == "Kotoka Airport"
+
+        r_near = detect_device_action("Find the nearest pharmacy near me")
+        assert r_near is not None
+        assert r_near["device_action"]["type"] == "maps_search"
+        assert "pharmacy" in r_near["device_action"]["query"].lower()
+
+    def test_food_ordering_and_guards(self) -> None:
+        r_bolt = detect_device_action("Order chicken jollof on Bolt Food")
+        assert r_bolt is not None
+        assert r_bolt["device_action"] == {
+            "type": "order_food",
+            "query": "chicken jollof",
+            "app": "bolt_food",
+        }
+
+        r_hint = detect_device_action("Order waakye", food_app_hint="glovo")
+        assert r_hint is not None
+        assert r_hint["device_action"] == {
+            "type": "order_food",
+            "query": "waakye",
+            "app": "glovo",
+        }
+
+        # Must NOT hijack work/email commands containing "order"
+        assert detect_device_action("Order my email alerts by time") is None
+
+    def test_alarm_timer_flashlight_whatsapp_dial_open_app(self) -> None:
+        r_alarm = detect_device_action("Set an alarm for 6:30 am called Morning Standup")
+        assert r_alarm is not None
+        assert r_alarm["device_action"] == {
+            "type": "set_alarm",
+            "hour": 6,
+            "minute": 30,
+            "label": "Morning Standup",
+        }
+
+        r_pm = detect_device_action("Wake me up at 7pm")
+        assert r_pm is not None
+        assert r_pm["device_action"]["hour"] == 19
+        assert r_pm["device_action"]["minute"] == 0
+
+        r_timer = detect_device_action("Start a 15 minute timer for coffee")
+        assert r_timer is not None
+        assert r_timer["device_action"] == {
+            "type": "set_timer",
+            "seconds": 900,
+            "label": "coffee",
+        }
+
+        r_timer2 = detect_device_action("Set a timer for 45 seconds")
+        assert r_timer2 is not None
+        assert r_timer2["device_action"]["seconds"] == 45
+
+        assert detect_device_action("Turn on my flashlight")["device_action"] == {  # type: ignore[index]
+            "type": "flashlight",
+            "on": True,
+        }
+        assert detect_device_action("Torch off")["device_action"] == {  # type: ignore[index]
+            "type": "flashlight",
+            "on": False,
+        }
+
+        r_wa = detect_device_action("Send a WhatsApp to 0551234567 saying I am on my way")
+        assert r_wa is not None
+        assert r_wa["device_action"] == {
+            "type": "whatsapp_draft",
+            "phone": "233551234567",
+            "text": "I am on my way",
+        }
+
+        r_dial = detect_device_action("Call +233 55 123 4567")
+        assert r_dial is not None
+        assert r_dial["device_action"] == {"type": "call_dial", "number": "+233551234567"}
+
+        r_app = detect_device_action("Open Uber")
+        assert r_app is not None
+        assert r_app["device_action"] == {"type": "open_app", "app": "uber"}
+
+        # Must NOT hijack Karl Duet internal tabs
+        assert detect_device_action("Open war room") is None
+        assert detect_device_action("Open inbox") is None
+
+
+class TestLiveMarketAndWebSearch:
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_live_fx_ghs_and_conversion(self) -> None:
+        assert is_market_query("What is the USD to GHS exchange rate right now?")
+        assert is_market_query("Convert $100 to cedis")
+        assert not is_market_query("Did my manager email me today?")
+
+        respx.get("https://open.er-api.com/v6/latest/USD").mock(
+            return_value=httpx.Response(
+                200,
+                json={"rates": {"USD": 1.0, "GHS": 15.5, "GBP": 0.78, "EUR": 0.92}},
+            )
+        )
+        res = await answer_live_market("Convert $100 to cedis")
+        assert res["provider"] == "jarvis_market"
+        assert "1,550.00 GHS" in res["answer"]
+        assert "1 USD = 15.50 GHS" in res["answer"]
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_live_gold_and_crypto(self) -> None:
+        assert is_market_query("What is the gold price right now?")
+        assert is_market_query("Check Bitcoin price")
+
+        respx.get("https://api.gold-api.com/price/XAU").mock(
+            return_value=httpx.Response(200, json={"price": 2742.50})
+        )
+        respx.get("https://api.coingecko.com/api/v3/simple/price").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "bitcoin": {"usd": 98500.0, "usd_24h_change": 2.4},
+                    "ethereum": {"usd": 3600.0, "usd_24h_change": -0.8},
+                    "solana": {"usd": 215.0, "usd_24h_change": 5.1},
+                },
+            )
+        )
+        res = await answer_live_market("Check gold and bitcoin price")
+        assert "$2,742.50" in res["answer"]
+        assert "BTC $98,500.00 (+2.4%)" in res["answer"]
+
+    def test_web_search_routing_guards_work_context(self) -> None:
+        assert is_web_search_query("Search the web for latest Flutter version")
+        assert is_web_search_query("Who is the president of Ghana?")
+        assert is_web_search_query("Look up Python 3.13 features")
+
+        # Work / calendar / inbox questions MUST NOT go to web search
+        assert not is_web_search_query("What is on my calendar this week?")
+        assert not is_web_search_query("Who is my manager emailing about server1?")
+        assert not is_web_search_query("Tell me about today's NOC alerts")
+        assert not is_web_search_query("How do I check Kannel SMSC logs?")
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_web_search_synthesizes_snippets(self) -> None:
+        db = Database(":memory:")
+        await db.connect()
+        try:
+            settings = _build_settings()
+            factory, _ = _mock_llm_factory(
+                [
+                    '{"answer": "Flutter 3.47 is the latest stable release with Impeller enabled by default.", '
+                    '"suggested_action": "none", "suggested_action_label": "", '
+                    '"highlights": ["Flutter 3.47 stable"]}'
+                ]
+            )
+            llm = FreeLLMRouter(settings, db, client_factory=factory)
+
+            respx.get(url__startswith="https://api.duckduckgo.com/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "Heading": "Flutter",
+                        "AbstractText": "",
+                        "RelatedTopics": [],
+                    },
+                )
+            )
+            respx.get(url__startswith="https://news.google.com/rss/search").mock(
+                return_value=httpx.Response(
+                    200,
+                    text=(
+                        "<rss><channel><item><title>Flutter 3.47 stable released</title>"
+                        "<pubDate>Mon, 14 Dec 2026</pubDate><description>Impeller default</description></item></channel></rss>"
+                    ),
+                )
+            )
+            respx.get(url__startswith="https://en.wikipedia.org/w/api.php").mock(
+                return_value=httpx.Response(200, json={"query": {"search": []}})
+            )
+            res = await answer_web_search(llm=llm, user_query="Search the web for latest Flutter version")
+            assert "Flutter 3.47" in res["answer"]
+            assert res["provider"].startswith("jarvis_web+")
+        finally:
+            await db.close()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_chat_uses_memory_for_food_app_and_executes_spotify_zero_llm() -> None:
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        settings = _build_settings()
+        rules = load_rules(Path("config/rules.example.yaml"))
+        factory, calls = _mock_llm_factory([])
+        pipeline = EmailPipeline(
+            settings=settings,
+            rules=rules,
+            db=db,
+            mail=FakeMailProvider(),
+            llm=FreeLLMRouter(settings, db, client_factory=factory),
+            approvals=FakeApprovals(),
+        )
+
+        # Save user's favorite delivery app in Memory Vault
+        mem_resp = await pipeline.chat_with_agent("Remember that my favorite food app is Glovo")
+        assert mem_resp["provider"] == "jarvis_memory"
+
+        # Now order food without specifying an app -> picks Glovo from Memory Vault!
+        food_resp = await pipeline.chat_with_agent("Order chicken jollof")
+        assert food_resp["provider"] == "jarvis_device"
+        assert food_resp["device_action"] == {
+            "type": "order_food",
+            "query": "chicken jollof",
+            "app": "glovo",
+        }
+
+        # Spotify command works with ZERO LLM calls
+        spot_resp = await pipeline.chat_with_agent("Play Sarkodie on Spotify")
+        assert spot_resp["device_action"] == {"type": "spotify_play", "query": "Sarkodie"}
+        assert len(calls) == 0
+    finally:
+        await db.close()

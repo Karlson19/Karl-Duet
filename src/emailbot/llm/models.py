@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -65,6 +65,7 @@ class AgentChatResult(BaseModel):
     ] = "none"
     suggested_action_label: str = Field(default="", max_length=80)
     highlights: list[str] = Field(default_factory=list)
+    device_action: dict[str, Any] | None = None
 
 
 class LLMCallResult(BaseModel, Generic[T]):

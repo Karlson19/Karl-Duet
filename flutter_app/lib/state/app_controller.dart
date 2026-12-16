@@ -522,17 +522,27 @@ class AppController extends ChangeNotifier {
       final ms = (resp['latency_ms'] as num?)?.toInt();
       final rawAnswer = (resp['answer'] ?? '').toString().trim();
       final answerText = rawAnswer.isEmpty ? _kEmptyAnswer : rawAnswer; // never a silent blank reply
-      chatTurns.add(
-        ChatTurn(
-          role: 'assistant',
-          text: answerText,
-          highlights: highlights,
-          suggestedAction: (resp['suggested_action'] ?? 'none').toString(),
-          suggestedActionLabel: (resp['suggested_action_label'] ?? '').toString(),
-          providerTag: prov.isNotEmpty ? '$prov${ms != null ? ' · ${ms}ms' : ''}' : '',
-        ),
+      final rawDeviceAction = resp['device_action'];
+      Map<String, dynamic>? deviceAction;
+      if (rawDeviceAction is Map && rawDeviceAction.isNotEmpty) {
+        deviceAction = rawDeviceAction.map((k, v) => MapEntry(k.toString(), v));
+      }
+      final turn = ChatTurn(
+        role: 'assistant',
+        text: answerText,
+        highlights: highlights,
+        suggestedAction: (resp['suggested_action'] ?? 'none').toString(),
+        suggestedActionLabel: (resp['suggested_action_label'] ?? '').toString(),
+        deviceAction: deviceAction,
+        providerTag: prov.isNotEmpty ? '$prov${ms != null ? ' · ${ms}ms' : ''}' : '',
       );
+      chatTurns.add(turn);
       if (speak) NativeBridge.speak(answerText);
+      if (deviceAction != null) {
+        final execRes = await NativeBridge.executeDeviceAction(deviceAction);
+        turn.actionExecuted = execRes['ok'] == true;
+        turn.deviceActionStatus = (execRes['message'] ?? '').toString();
+      }
       return answerText;
     } catch (e) {
       chatTurns.add(
@@ -547,6 +557,31 @@ class AppController extends ChangeNotifier {
       isChatThinking = false;
       notifyListeners();
     }
+  }
+
+  static bool _deviceActionLeavesApp(Map<String, dynamic> action) {
+    const externalTypes = {
+      'spotify_play',
+      'maps_navigate',
+      'maps_search',
+      'order_food',
+      'whatsapp_draft',
+      'call_dial',
+      'open_app',
+    };
+    return externalTypes.contains((action['type'] ?? '').toString());
+  }
+
+  Future<String> executeDeviceActionForTurn(ChatTurn turn) async {
+    final action = turn.deviceAction;
+    if (action == null || action.isEmpty) return 'No device action attached.';
+    final execRes = await NativeBridge.executeDeviceAction(action);
+    turn.actionExecuted = execRes['ok'] == true;
+    turn.deviceActionStatus = (execRes['message'] ?? '').toString();
+    notifyListeners();
+    return turn.deviceActionStatus.isNotEmpty
+        ? turn.deviceActionStatus
+        : (turn.actionExecuted ? 'Action executed.' : 'Action could not run.');
   }
 
   Future<String> executeChatAction(ChatTurn turn) async {
@@ -1045,6 +1080,10 @@ class AppController extends ChangeNotifier {
         jarvisSubtitle = replyToSpeak;
         notifyListeners();
         await _jarvisSay(replyToSpeak);
+        final lastAction = chatTurns.isNotEmpty ? chatTurns.last.deviceAction : null;
+        if (lastAction != null && _deviceActionLeavesApp(lastAction)) {
+          break;
+        }
       }
     } catch (e) {
       jarvisSubtitle = 'Jarvis error: $e';

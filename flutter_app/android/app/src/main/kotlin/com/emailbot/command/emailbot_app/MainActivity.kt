@@ -1,20 +1,31 @@
 package com.emailbot.command.emailbot_app
 
 import android.Manifest
+import android.app.SearchManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -237,6 +248,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     result.success(micLevelInternal())
                 }
 
+                "executeDeviceAction" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val payload = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    result.success(executeDeviceActionInternal(payload))
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -363,6 +380,404 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
             0.0
         }
+    }
+
+    // --- Iron Man Jarvis Native Android Device Hands ---
+
+    private fun isAppInstalled(pkg: String): Boolean {
+        return try {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun copyTextToClipboard(label: String, text: String) {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun launchPackage(pkg: String): Boolean {
+        return try {
+            val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchUrl(url: String, preferredPackage: String? = null): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!preferredPackage.isNullOrBlank() && isAppInstalled(preferredPackage)) {
+                    setPackage(preferredPackage)
+                }
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            if (!preferredPackage.isNullOrBlank()) {
+                launchUrl(url, preferredPackage = null)
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun executeDeviceActionInternal(action: Map<String, Any?>): Map<String, Any> {
+        val type = (action["type"] ?: "").toString().trim().lowercase(Locale.US)
+        return try {
+            when (type) {
+                "spotify_play" -> handleSpotifyPlay((action["query"] ?: "").toString().trim())
+                "media_control" -> handleMediaControl((action["command"] ?: "").toString().trim().lowercase(Locale.US))
+                "maps_navigate" -> handleMapsNavigate(
+                    (action["destination"] ?: "").toString().trim(),
+                    (action["mode"] ?: "driving").toString().trim().lowercase(Locale.US)
+                )
+                "maps_search" -> handleMapsSearch((action["query"] ?: "").toString().trim())
+                "order_food" -> handleOrderFood(
+                    (action["query"] ?: "food").toString().trim(),
+                    (action["app"] ?: "auto").toString().trim().lowercase(Locale.US)
+                )
+                "set_alarm" -> handleSetAlarm(
+                    (action["hour"] as? Number)?.toInt() ?: 7,
+                    (action["minute"] as? Number)?.toInt() ?: 0,
+                    (action["label"] ?: "Karl Duet Alarm").toString().trim()
+                )
+                "set_timer" -> handleSetTimer(
+                    (action["seconds"] as? Number)?.toInt() ?: 60,
+                    (action["label"] ?: "Karl Duet Timer").toString().trim()
+                )
+                "flashlight" -> handleFlashlight(action["on"] == true)
+                "whatsapp_draft" -> handleWhatsAppDraft(
+                    (action["phone"] ?: "").toString().trim(),
+                    (action["text"] ?: "").toString().trim()
+                )
+                "call_dial" -> handleCallDial((action["number"] ?: "").toString().trim())
+                "open_app" -> handleOpenApp((action["app"] ?: "").toString().trim())
+                else -> mapOf("ok" to false, "message" to "Unknown device action: $type")
+            }
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Action failed: ${e.message ?: type}")
+        }
+    }
+
+    private fun handleSpotifyPlay(query: String): Map<String, Any> {
+        val q = query.ifBlank { "Afrobeats" }
+        val spotifyPkg = "com.spotify.music"
+        if (isAppInstalled(spotifyPkg)) {
+            try {
+                val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                    setPackage(spotifyPkg)
+                    putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                    putExtra(SearchManager.QUERY, q)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(playIntent)
+                return mapOf("ok" to true, "message" to "Playing '$q' in Spotify.")
+            } catch (_: Exception) {
+            }
+            if (launchUrl("spotify:search:${Uri.encode(q)}", preferredPackage = spotifyPkg)) {
+                return mapOf("ok" to true, "message" to "Opened Spotify search for '$q'.")
+            }
+            if (launchPackage(spotifyPkg)) {
+                return mapOf("ok" to true, "message" to "Opened Spotify.")
+            }
+        }
+        val ytMusicPkg = "com.google.android.apps.youtube.music"
+        if (isAppInstalled(ytMusicPkg)) {
+            try {
+                val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                    setPackage(ytMusicPkg)
+                    putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                    putExtra(SearchManager.QUERY, q)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(playIntent)
+                return mapOf("ok" to true, "message" to "Playing '$q' in YouTube Music.")
+            } catch (_: Exception) {
+            }
+        }
+        val opened = launchUrl("https://open.spotify.com/search/${Uri.encode(q)}")
+        return mapOf(
+            "ok" to opened,
+            "message" to if (opened) "Opened Spotify web for '$q'." else "Spotify is not installed."
+        )
+    }
+
+    private fun handleMediaControl(command: String): Map<String, Any> {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return mapOf("ok" to false, "message" to "Audio service unavailable.")
+        val keyCode = when (command) {
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> null
+        }
+        if (keyCode != null) {
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            return mapOf("ok" to true, "message" to "Sent media command: $command.")
+        }
+        when (command) {
+            "volume_up" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                return mapOf("ok" to true, "message" to "Volume raised.")
+            }
+            "volume_down" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                return mapOf("ok" to true, "message" to "Volume lowered.")
+            }
+            "mute" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                }
+                return mapOf("ok" to true, "message" to "Toggled media mute.")
+            }
+        }
+        return mapOf("ok" to false, "message" to "Unsupported media command: $command.")
+    }
+
+    private fun handleMapsNavigate(destination: String, mode: String): Map<String, Any> {
+        if (destination.isBlank()) return mapOf("ok" to false, "message" to "No destination specified.")
+        val mapsPkg = "com.google.android.apps.maps"
+        val enc = Uri.encode(destination)
+        if (mode == "transit") {
+            val url = "https://www.google.com/maps/dir/?api=1&destination=$enc&travelmode=transit"
+            val ok = launchUrl(url, preferredPackage = mapsPkg)
+            return mapOf("ok" to ok, "message" to if (ok) "Opened transit directions to $destination." else "Could not open Maps.")
+        }
+        val modeChar = when (mode) {
+            "walking" -> "w"
+            "bicycling" -> "b"
+            else -> "d"
+        }
+        val navOk = launchUrl("google.navigation:q=$enc&mode=$modeChar", preferredPackage = mapsPkg)
+        if (navOk) {
+            return mapOf("ok" to true, "message" to "Started Google Maps navigation to $destination.")
+        }
+        val webOk = launchUrl("https://www.google.com/maps/dir/?api=1&destination=$enc")
+        return mapOf("ok" to webOk, "message" to if (webOk) "Opened Maps directions to $destination." else "Could not open Maps.")
+    }
+
+    private fun handleMapsSearch(query: String): Map<String, Any> {
+        if (query.isBlank()) return mapOf("ok" to false, "message" to "No search query specified.")
+        val mapsPkg = "com.google.android.apps.maps"
+        val enc = Uri.encode(query)
+        val ok = launchUrl("geo:0,0?q=$enc", preferredPackage = mapsPkg) ||
+            launchUrl("https://www.google.com/maps/search/?api=1&query=$enc")
+        return mapOf("ok" to ok, "message" to if (ok) "Searched Google Maps for '$query'." else "Could not open Maps.")
+    }
+
+    private fun handleOrderFood(query: String, preferredApp: String): Map<String, Any> {
+        val dish = query.ifBlank { "food" }
+        if (dish.lowercase(Locale.US) != "food") {
+            copyTextToClipboard("Karl Duet Food Order", dish)
+        }
+        val catalog = listOf(
+            Triple("bolt_food", "com.bolt.deliveryclient", "Bolt Food"),
+            Triple("glovo", "com.glovo", "Glovo"),
+            Triple("hubtel", "com.hubtel.app", "Hubtel"),
+            Triple("chowdeck", "com.chowdeck.customer", "Chowdeck"),
+            Triple("uber_eats", "com.ubercab.eats", "Uber Eats"),
+        )
+        // Try explicitly requested app first
+        if (preferredApp.isNotBlank() && preferredApp != "auto") {
+            val match = catalog.firstOrNull { it.first == preferredApp }
+            if (match != null && launchPackage(match.second)) {
+                val clipNote = if (dish.lowercase(Locale.US) != "food") " ('$dish' copied to clipboard)" else ""
+                return mapOf("ok" to true, "message" to "Opened ${match.third}$clipNote.")
+            }
+        }
+        // Otherwise pick the first installed Ghana food delivery app
+        for ((_, pkg, name) in catalog) {
+            if (launchPackage(pkg)) {
+                val clipNote = if (dish.lowercase(Locale.US) != "food") " ('$dish' copied to clipboard)" else ""
+                return mapOf("ok" to true, "message" to "Opened $name$clipNote.")
+            }
+        }
+        // Fallback: open Bolt Food web or Google Maps food delivery search
+        val fallbackUrl = "https://www.google.com/maps/search/?api=1&query=${Uri.encode("$dish delivery near me")}"
+        val ok = launchUrl(fallbackUrl, preferredPackage = "com.google.android.apps.maps")
+        return mapOf(
+            "ok" to ok,
+            "message" to if (ok) "No delivery app found; opened Maps search for '$dish'." else "Install Bolt Food, Glovo, or Hubtel to order directly."
+        )
+    }
+
+    private fun handleSetAlarm(hour: Int, minute: Int, label: String): Map<String, Any> {
+        val safeHr = hour.coerceIn(0, 23)
+        val safeMin = minute.coerceIn(0, 59)
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, safeHr)
+                putExtra(AlarmClock.EXTRA_MINUTES, safeMin)
+                putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Karl Duet Alarm" })
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            mapOf("ok" to true, "message" to String.format(Locale.US, "Alarm set for %02d:%02d.", safeHr, safeMin))
+        } catch (_: Exception) {
+            try {
+                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, safeHr)
+                    putExtra(AlarmClock.EXTRA_MINUTES, safeMin)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Karl Duet Alarm" })
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                mapOf("ok" to true, "message" to String.format(Locale.US, "Opened Clock to set %02d:%02d alarm.", safeHr, safeMin))
+            } catch (e: Exception) {
+                mapOf("ok" to false, "message" to "Could not set alarm: ${e.message}")
+            }
+        }
+    }
+
+    private fun handleSetTimer(seconds: Int, label: String): Map<String, Any> {
+        val safeSecs = seconds.coerceIn(1, 86400)
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, safeSecs)
+                putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Karl Duet Timer" })
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            mapOf("ok" to true, "message" to "Started ${safeSecs}s timer.")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Could not start timer: ${e.message}")
+        }
+    }
+
+    private fun handleFlashlight(turnOn: Boolean): Map<String, Any> {
+        val cm = getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return mapOf("ok" to false, "message" to "Camera service unavailable.")
+        var chosenId: String? = null
+        for (id in cm.cameraIdList) {
+            val chars = cm.getCameraCharacteristics(id)
+            val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            if (!hasFlash) continue
+            val facing = chars.get(CameraCharacteristics.LENS_FACING)
+            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                chosenId = id
+                break
+            }
+            if (chosenId == null) chosenId = id
+        }
+        val camId = chosenId ?: return mapOf("ok" to false, "message" to "No flashlight found on device.")
+        cm.setTorchMode(camId, turnOn)
+        return mapOf("ok" to true, "message" to if (turnOn) "Flashlight ON." else "Flashlight OFF.")
+    }
+
+    private fun handleWhatsAppDraft(phone: String, text: String): Map<String, Any> {
+        val digits = phone.replace(Regex("[^\\d]"), "")
+        if (digits.length < 8) return mapOf("ok" to false, "message" to "Invalid phone number.")
+        val url = "https://wa.me/$digits?text=${Uri.encode(text)}"
+        val pkg = when {
+            isAppInstalled("com.whatsapp") -> "com.whatsapp"
+            isAppInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+            else -> null
+        }
+        val ok = launchUrl(url, preferredPackage = pkg)
+        return mapOf("ok" to ok, "message" to if (ok) "Opened WhatsApp draft." else "Could not open WhatsApp.")
+    }
+
+    private fun handleCallDial(number: String): Map<String, Any> {
+        val clean = number.replace(Regex("[^\\d+]"), "")
+        if (clean.length < 3) return mapOf("ok" to false, "message" to "Invalid phone number.")
+        return try {
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            mapOf("ok" to true, "message" to "Opened dialer for $clean.")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Could not open dialer: ${e.message}")
+        }
+    }
+
+    private fun handleOpenApp(appQuery: String): Map<String, Any> {
+        val q = appQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) return mapOf("ok" to false, "message" to "No app specified.")
+
+        // System intents first
+        if (q == "settings") {
+            startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return mapOf("ok" to true, "message" to "Opened Settings.")
+        }
+        if (q == "camera") {
+            startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return mapOf("ok" to true, "message" to "Opened Camera.")
+        }
+        if (q == "clock" || q == "alarms") {
+            startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return mapOf("ok" to true, "message" to "Opened Clock.")
+        }
+
+        val knownPackages = mapOf(
+            "spotify" to listOf("com.spotify.music"),
+            "google maps" to listOf("com.google.android.apps.maps"),
+            "maps" to listOf("com.google.android.apps.maps"),
+            "bolt food" to listOf("com.bolt.deliveryclient"),
+            "glovo" to listOf("com.glovo"),
+            "hubtel" to listOf("com.hubtel.app"),
+            "chowdeck" to listOf("com.chowdeck.customer"),
+            "uber eats" to listOf("com.ubercab.eats"),
+            "bolt" to listOf("ee.mtakso.client"),
+            "uber" to listOf("com.ubercab"),
+            "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "youtube" to listOf("com.google.android.youtube"),
+            "youtube music" to listOf("com.google.android.apps.youtube.music"),
+            "chrome" to listOf("com.android.chrome"),
+            "gmail" to listOf("com.google.android.gm"),
+            "telegram" to listOf("org.telegram.messenger", "org.telegram.messenger.web"),
+            "calendar" to listOf("com.google.android.calendar", "com.samsung.android.calendar"),
+            "instagram" to listOf("com.instagram.android"),
+            "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
+            "x" to listOf("com.twitter.android"),
+            "twitter" to listOf("com.twitter.android"),
+            "slack" to listOf("com.Slack"),
+            "teams" to listOf("com.microsoft.teams"),
+            "zoom" to listOf("us.zoom.videomeetings"),
+        )
+        knownPackages[q]?.forEach { pkg ->
+            if (launchPackage(pkg)) {
+                return mapOf("ok" to true, "message" to "Opened $appQuery.")
+            }
+        }
+
+        // Dynamic fuzzy search across all installed launcher apps
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(mainIntent, 0)
+        var bestPkg: String? = null
+        var bestLabel: String? = null
+        for (ri in apps) {
+            val label = ri.loadLabel(packageManager)?.toString()?.trim() ?: continue
+            val lowLabel = label.lowercase(Locale.US)
+            if (lowLabel == q) {
+                bestPkg = ri.activityInfo.packageName
+                bestLabel = label
+                break
+            }
+            if (bestPkg == null && (lowLabel.contains(q) || q.contains(lowLabel))) {
+                bestPkg = ri.activityInfo.packageName
+                bestLabel = label
+            }
+        }
+        if (bestPkg != null && launchPackage(bestPkg)) {
+            return mapOf("ok" to true, "message" to "Opened ${bestLabel ?: appQuery}.")
+        }
+        return mapOf("ok" to false, "message" to "App '$appQuery' is not installed on this device.")
     }
 
     private fun cleanupRecorder() {

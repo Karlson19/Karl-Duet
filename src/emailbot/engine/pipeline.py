@@ -40,6 +40,13 @@ from emailbot.engine.incidents import (
     build_live_incidents,
     build_shift_handover,
 )
+from emailbot.engine.jarvis_actions import (
+    answer_live_market,
+    answer_web_search,
+    detect_device_action,
+    is_market_query,
+    is_web_search_query,
+)
 from emailbot.engine.jarvis_tools import (
     answer_ghana_news,
     answer_live_time,
@@ -1313,7 +1320,28 @@ class EmailPipeline:
                 "latency_ms": 1,
             }
 
-        # 3. Live Jarvis World Tools: Exact Time, Ghana Rain/Weather, Live Ghana Trending News, Schedule Planner
+        # 3. Iron Man Jarvis Hands & Live World Tools:
+        # Device actions (Spotify, Maps, Food, Alarm/Timer, Flashlight, Open App),
+        # Live FX/GHS/Gold/Crypto, Exact Time, Rain/Weather, News, Schedule, Web Search.
+        food_hint = "auto"
+        if any(w in clean_msg.lower() for w in ("order", "food", "jollof", "pizza", "burger", "waakye", "eat", "hungry")):
+            try:
+                mems = await self.db.list_memories(limit=30)
+                joined_mem = " ".join(str(m.get("content") or "").lower() for m in mems)
+                for k, v in (("bolt food", "bolt_food"), ("glovo", "glovo"), ("hubtel", "hubtel"), ("chowdeck", "chowdeck")):
+                    if k in joined_mem:
+                        food_hint = v
+                        break
+            except Exception:
+                pass
+
+        dev_res = detect_device_action(clean_msg, food_app_hint=food_hint)
+        if dev_res is not None:
+            return dev_res
+
+        if is_market_query(clean_msg):
+            return await answer_live_market(clean_msg)
+
         if is_time_query(clean_msg):
             return answer_live_time(clean_msg, default_tz=self.settings.timezone)
 
@@ -1337,6 +1365,9 @@ class EmailPipeline:
                 calendar_events=cal_agenda,
                 tz_name=self.settings.timezone,
             )
+
+        if is_web_search_query(clean_msg):
+            return await answer_web_search(llm=self.llm, user_query=clean_msg)
 
         metrics = await self.db.get_today_metrics()
         recent = await self.db.list_processed_messages(limit=35)
@@ -1440,6 +1471,7 @@ class EmailPipeline:
             "suggested_action": res.data.suggested_action,
             "suggested_action_label": res.data.suggested_action_label,
             "highlights": res.data.highlights,
+            "device_action": res.data.device_action,
             "provider": res.provider,
             "model": res.model,
             "latency_ms": res.latency_ms,
