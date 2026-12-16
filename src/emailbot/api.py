@@ -135,6 +135,10 @@ class ConnectFinishRequest(BaseModel):
     error: str | None = Field(default=None, max_length=200)
 
 
+class ICalConnectRequest(BaseModel):
+    url: str = Field(min_length=12, max_length=1200)
+
+
 class PlaybookStepToggleRequest(BaseModel):
     step_id: str = Field(min_length=1, max_length=40)
     done: bool
@@ -521,10 +525,33 @@ def create_api_app(
         except ConnectError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/connections/ical", dependencies=[Depends(require_auth)])
+    async def save_ical_connection(body: ICalConnectRequest) -> dict[str, Any]:
+        if pipeline.calendar is None:
+            raise HTTPException(status_code=503, detail="Calendar service is not initialized.")
+        try:
+            upcoming = await pipeline.calendar.set_ical_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Could not fetch that iCal link. Double-check the secret iCal URL and try again.",
+            ) from exc
+        status = await google_connect.status()
+        status["upcoming_7d_count"] = upcoming
+        return status
+
+    @app.delete("/api/connections/ical", dependencies=[Depends(require_auth)])
+    async def delete_ical_connection() -> dict[str, Any]:
+        if pipeline.calendar is not None:
+            await pipeline.calendar.clear_ical_url()
+        return await google_connect.status()
+
     @app.get("/api/calendar/agenda", dependencies=[Depends(require_auth)])
-    async def calendar_agenda() -> dict[str, Any]:
-        connected = pipeline.calendar is not None and pipeline.calendar.connected()
-        return {"connected": connected, "items": await pipeline.calendar_agenda() if connected else []}
+    async def calendar_agenda(days: int = Query(default=2, ge=1, le=14)) -> dict[str, Any]:
+        connected = pipeline.calendar is not None and await pipeline.calendar.is_any_connected()
+        return {"connected": connected, "items": await pipeline.calendar_agenda(days=days) if connected else []}
 
     @app.get("/api/audit", dependencies=[Depends(require_auth)])
     async def list_audit(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:

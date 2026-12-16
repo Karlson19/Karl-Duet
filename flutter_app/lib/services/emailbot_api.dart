@@ -260,6 +260,24 @@ class EmailBotApi {
     return _decode(resp);
   }
 
+  Future<Map<String, dynamic>> saveIcalConnection(String url) async {
+    final resp = await _client
+        .post(
+          _uri('/api/connections/ical'),
+          headers: _headers,
+          body: jsonEncode({'url': url.trim()}),
+        )
+        .timeout(const Duration(seconds: 25));
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> deleteIcalConnection() async {
+    final resp = await _client
+        .delete(_uri('/api/connections/ical'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    return _decode(resp);
+  }
+
   Future<Map<String, dynamic>> finishConnection({required String state, String? code, String? error}) async {
     final resp = await _client
         .post(

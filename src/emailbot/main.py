@@ -83,7 +83,7 @@ class EmailBotRunner:
             approvals=self.approvals,
             events=self.events,
         )
-        self.pipeline.calendar = GoogleCalendar(settings.gmail_token_path, settings.timezone)
+        self.pipeline.calendar = GoogleCalendar(settings.gmail_token_path, settings.timezone, db=self.db)
         if tg_channel is not None:
             tg_channel.bind_pipeline(self.pipeline)
 

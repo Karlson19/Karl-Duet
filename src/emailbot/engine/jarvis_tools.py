@@ -366,12 +366,14 @@ async def answer_schedule_planner(
     open_tasks: list[dict[str, Any]],
     sla_items: list[dict[str, Any]],
     ops_events: list[dict[str, Any]],
+    calendar_events: list[str] | None = None,
     tz_name: str = "Africa/Accra",
 ) -> dict[str, Any]:
     local_dt = utc_now().astimezone(ZoneInfo(tz_name))
     tasks_txt = "\n".join(f"- {t['title']} ({t.get('category', 'personal')})" for t in open_tasks[:8]) or "(none)"
     sla_txt = "\n".join(f"- Reply to {s['person']}: {s['subject'][:55]}" for s in sla_items[:4]) or "(none)"
     ops_txt = "\n".join(f"- [{e['kind']}] {e['title']}" for e in ops_events[:4]) or "(none)"
+    cal_txt = "\n".join(f"- {c}" for c in (calendar_events or [])[:10]) or "(none)"
 
     sys_prompt = """You are Karl Duet (Jarvis), planning a realistic, sharp time-blocked daily schedule for an Application Support / NOC Engineer.
 Combine their explicit request with their open tasks, boss SLA items, and maintenance windows.
@@ -390,6 +392,7 @@ Respond ONLY with valid JSON:
         f"Schedule request: {user_request}\n\n"
         f"Open Personal Tasks:\n{tasks_txt}\n\n"
         f"Open Boss/Client Replies:\n{sla_txt}\n\n"
+        f"Calendar Meetings:\n{cal_txt}\n\n"
         f"Maintenance / Deadlines:\n{ops_txt}"
     )
 

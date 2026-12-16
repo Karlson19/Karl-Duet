@@ -101,9 +101,103 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
     }
   }
 
+  Future<void> _connectIcal(Map<String, dynamic> item) async {
+    final id = item['id'] as String;
+    final ctrl = TextEditingController();
+    final url = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Personal Calendar (iCal)'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'In Google Calendar (web) -> Settings -> your calendar -> Integrate calendar -> copy "Secret address in iCal format".',
+                style: TextStyle(fontSize: 12.5, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                obscureText: true,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Secret iCal URL (https://...basic.ics)',
+                  hintText: 'https://calendar.google.com/calendar/ical/.../basic.ics',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final v = ctrl.text.trim();
+              if (v.isNotEmpty) Navigator.of(ctx).pop(v);
+            },
+            child: const Text('Save & Verify'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (url == null || url.isEmpty || !mounted) return;
+
+    setState(() {
+      _busyId = id;
+      _errors.remove(id);
+    });
+    try {
+      final body = await widget.api.saveIcalConnection(url);
+      if (!mounted) return;
+      final upcoming = (body['upcoming_7d_count'] as num?)?.toInt();
+      setState(() {
+        _items = [for (final c in (body['connectors'] as List? ?? const [])) Map<String, dynamic>.from(c as Map)];
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+          upcoming != null
+              ? 'Personal Calendar connected ($upcoming events in the next 7 days).'
+              : 'Personal Calendar connected.',
+        ),
+      ));
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _errors[id] = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _errors[id] = 'Could not save calendar link. Try again.');
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  Future<void> _disconnectIcal(Map<String, dynamic> item) async {
+    final id = item['id'] as String;
+    setState(() {
+      _busyId = id;
+      _errors.remove(id);
+    });
+    try {
+      final body = await widget.api.deleteIcalConnection();
+      if (!mounted) return;
+      setState(() {
+        _items = [for (final c in (body['connectors'] as List? ?? const [])) Map<String, dynamic>.from(c as Map)];
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Personal Calendar disconnected.')),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _errors[id] = 'Could not disconnect right now.');
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
   IconData _iconFor(String id) => switch (id) {
         'gmail' => Icons.mail_outline_rounded,
         'calendar' => Icons.calendar_month_outlined,
+        'personal_calendar' => Icons.event_available_rounded,
         _ => Icons.extension_outlined,
       };
 
@@ -160,11 +254,14 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
 
   Widget _row(ThemeData theme, Map<String, dynamic> item, Color? muted) {
     final id = item['id'] as String;
+    final kind = item['kind'] as String? ?? 'oauth';
     final status = item['status'] as String? ?? 'not_connected';
     final busy = _busyId == id;
     final error = _errors[id];
     final detail = busy
-        ? 'Waiting for you to finish on Google\'s page…'
+        ? (kind == 'ical'
+            ? 'Checking your private iCal calendar feed…'
+            : 'Waiting for you to finish on Google\'s page…')
         : (item['detail'] as String?) ?? (item['description'] as String? ?? '');
 
     // Only the compact badge sits beside the name; buttons go under the description so the
@@ -175,21 +272,39 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
     final List<Widget> actions = busy
         ? [
             const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-            OutlinedButton(onPressed: _flow.cancel, child: const Text('Cancel')),
+            if (kind != 'ical') OutlinedButton(onPressed: _flow.cancel, child: const Text('Cancel')),
           ]
-        : status == 'needs_api'
-            ? [
-                FilledButton.tonal(onPressed: () => _openEnableLink(item), child: const Text('Enable API')),
-                TextButton(onPressed: _load, child: const Text('Check again')),
-              ]
-            : status == 'connected'
-                ? const []
+        : kind == 'ical'
+            ? (status == 'connected'
+                ? [
+                    OutlinedButton(
+                      onPressed: _busyId == null ? () => _connectIcal(item) : null,
+                      child: const Text('Update Link'),
+                    ),
+                    TextButton(
+                      onPressed: _busyId == null ? () => _disconnectIcal(item) : null,
+                      child: const Text('Disconnect'),
+                    ),
+                  ]
                 : [
                     FilledButton.tonal(
-                      onPressed: _busyId == null ? () => _connect(item) : null,
-                      child: Text(status == 'reconnect' ? 'Reconnect' : 'Connect'),
+                      onPressed: _busyId == null ? () => _connectIcal(item) : null,
+                      child: const Text('Add iCal Link'),
                     ),
-                  ];
+                  ])
+            : status == 'needs_api'
+                ? [
+                    FilledButton.tonal(onPressed: () => _openEnableLink(item), child: const Text('Enable API')),
+                    TextButton(onPressed: _load, child: const Text('Check again')),
+                  ]
+                : status == 'connected'
+                    ? const []
+                    : [
+                        FilledButton.tonal(
+                          onPressed: _busyId == null ? () => _connect(item) : null,
+                          child: Text(status == 'reconnect' ? 'Reconnect' : 'Connect'),
+                        ),
+                      ];
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),

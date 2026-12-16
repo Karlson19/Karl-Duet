@@ -345,4 +345,21 @@ class GoogleConnect:
                 elif health == "error":
                     item["detail"] = "Connected, but Google Calendar didn't answer just now."
             items.append(item)
+        if self.calendar is not None:
+            ical_on = await self.calendar.ical_connected()
+            ical_item: dict[str, Any] = {
+                "id": "personal_calendar",
+                "kind": "ical",
+                "name": "Personal Calendar (iCal)",
+                "description": "Use any personal Google, Apple, or Outlook calendar via its secret iCal link. Read-only.",
+                "status": "connected" if ical_on else "not_connected",
+            }
+            if ical_on:
+                ical_health = await self.calendar.ical_health()
+                ical_item["detail"] = (
+                    "Connected via private iCal link. Jarvis & Morning Brief see your personal schedule."
+                    if ical_health == "ok"
+                    else "Saved, but the calendar feed did not answer just now."
+                )
+            items.append(ical_item)
         return {"account": self.settings.user_email, "connectors": items}

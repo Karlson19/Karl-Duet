@@ -1251,12 +1251,12 @@ class EmailPipeline:
             self.settings, self.db, lookback_hours=lookback_hours, now=now, agenda=agenda
         )
 
-    async def calendar_agenda(self, now: datetime | None = None) -> list[str]:
-        """Today/tomorrow meetings, or [] when Calendar isn't connected. Never raises."""
+    async def calendar_agenda(self, now: datetime | None = None, *, days: int = 2) -> list[str]:
+        """Upcoming meetings across Work + Personal iCal, or [] when disconnected. Never raises."""
         if self.calendar is None:
             return []
         try:
-            return await self.calendar.agenda_lines(now=now)
+            return await self.calendar.agenda_lines(now=now, days=days)
         except Exception as exc:  # the brief and chat must work without a calendar
             log.warning("calendar_agenda_failed", error=str(exc)[:200])
             return []
@@ -1327,12 +1327,14 @@ class EmailPipeline:
             open_tasks = await self.db.list_personal_tasks(status="open", limit=12)
             sla = await self.get_sla_radar()
             ops_events = await self.db.list_ops_events(include_past=False, limit=6)
+            cal_agenda = await self.calendar_agenda(days=2)
             return await answer_schedule_planner(
                 llm=self.llm,
                 user_request=clean_msg,
                 open_tasks=open_tasks,
                 sla_items=sla.get("items") or [],
                 ops_events=ops_events,
+                calendar_events=cal_agenda,
                 tz_name=self.settings.timezone,
             )
 
@@ -1358,10 +1360,36 @@ class EmailPipeline:
             f"User: {self.settings.user_email} | VIP Auto-Ack: {self.settings.vip_auto_ack_enabled} | Paused: {paused} | Watch Quiet: {quiet}",
             f"Today Metrics (UTC): {metrics}",
         ]
-        agenda = await self.calendar_agenda()
+        low_q = clean_msg.lower()
+        cal_days = (
+            7
+            if any(
+                kw in low_q
+                for kw in (
+                    "calendar",
+                    "meeting",
+                    "schedule",
+                    "agenda",
+                    "event",
+                    "week",
+                    "weekend",
+                    "busy",
+                    "free",
+                    "monday",
+                    "tuesday",
+                    "wednesday",
+                    "thursday",
+                    "friday",
+                    "saturday",
+                    "sunday",
+                )
+            )
+            else 2
+        )
+        agenda = await self.calendar_agenda(days=cal_days)
         if agenda:
-            lines.append("Calendar (Google, read-only):")
-            lines.extend(f"  - {a}" for a in agenda[:12])
+            lines.append(f"Calendar (next {cal_days} days, read-only):")
+            lines.extend(f"  - {a}" for a in agenda[:20])
         if rel_memories:
             lines.append(format_memories_for_prompt(rel_memories))
         if open_tasks:

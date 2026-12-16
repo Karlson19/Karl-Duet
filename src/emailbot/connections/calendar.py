@@ -1,13 +1,14 @@
-"""Read-only Google Calendar access for Jarvis, the chat agent and the morning brief."""
+"""Read-only Google Calendar (Work OAuth + Personal Secret iCal) for Jarvis, chat, and Morning Brief."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from google.auth.exceptions import RefreshError
@@ -17,10 +18,15 @@ from googleapiclient.errors import HttpError
 from emailbot.connections.google import CALENDAR_SCOPE, TokenFile, token_scopes
 from emailbot.logging_setup import get_logger
 
+if TYPE_CHECKING:
+    from emailbot.db import Database
+
 log = get_logger(__name__)
 
 _EVENTS_TTL = 300.0  # seconds; chat asks often, meetings rarely change minute to minute
 _HEALTH_TTL = 60.0
+KV_ICAL_URL = "calendar_ical_url"
+_ICAL_DISABLED_SENTINEL = "__disconnected__"
 
 
 class CalendarUnavailable(RuntimeError):
@@ -89,23 +95,88 @@ def _parse(item: dict[str, Any]) -> CalendarEvent | None:
     return None
 
 
+def _event_sort_key(e: CalendarEvent, tz: ZoneInfo) -> datetime:
+    if isinstance(e.start, datetime):
+        return e.start.astimezone(timezone.utc)
+    return datetime(e.start.year, e.start.month, e.start.day, tzinfo=tz).astimezone(timezone.utc)
+
+
 class GoogleCalendar:
-    def __init__(self, token_path: Path, timezone: str) -> None:
+    def __init__(
+        self,
+        token_path: Path,
+        timezone: str,
+        *,
+        db: Database | None = None,
+        ical_http_factory: Any = None,
+    ) -> None:
         self.token_path = Path(token_path)
         self.tokens = TokenFile(self.token_path)
+        self.db = db
+        self._tz_name = timezone
         try:
             self.tz = ZoneInfo(timezone)
         except Exception:
             self.tz = ZoneInfo("UTC")
         self._events_cache: tuple[float, tuple[str, str], list[CalendarEvent]] | None = None
         self._health_cache: tuple[float, str] | None = None
+        self._ical_http_factory = ical_http_factory
+        self._ical_client: Any = None
+
+    def _ical(self) -> Any:
+        if self._ical_client is None:
+            from emailbot.connections.ical import ICalCalendar
+
+            self._ical_client = ICalCalendar(self._tz_name, http_factory=self._ical_http_factory)
+        return self._ical_client
+
+    def oauth_connected(self) -> bool:
+        return CALENDAR_SCOPE in token_scopes(self.token_path)
 
     def connected(self) -> bool:
-        return CALENDAR_SCOPE in token_scopes(self.token_path)
+        return self.oauth_connected() or bool(os.getenv("CALENDAR_ICAL_URL", "").strip())
+
+    async def active_ical_url(self) -> str:
+        if self.db is not None:
+            saved = await self.db.get_kv(KV_ICAL_URL)
+            if saved == _ICAL_DISABLED_SENTINEL:
+                return ""
+            if saved and saved.strip():
+                return saved.strip()
+        return os.getenv("CALENDAR_ICAL_URL", "").strip()
+
+    async def is_any_connected(self) -> bool:
+        return self.oauth_connected() or bool(await self.active_ical_url())
+
+    async def ical_connected(self) -> bool:
+        return bool(await self.active_ical_url())
+
+    async def set_ical_url(self, url: str) -> int:
+        """Validate, live-test, and save a personal secret iCal (.ics) feed URL."""
+        from emailbot.connections.ical import validate_ical_url
+
+        clean = validate_ical_url(url)
+        now = datetime.now(self.tz)
+        day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        events = await self._ical().events_between(clean, day0, day0 + timedelta(days=7), force=True)
+        if self.db is not None:
+            await self.db.set_kv(KV_ICAL_URL, clean)
+        self.invalidate()
+        return len(events)
+
+    async def clear_ical_url(self) -> None:
+        if self.db is not None:
+            if os.getenv("CALENDAR_ICAL_URL", "").strip():
+                await self.db.set_kv(KV_ICAL_URL, _ICAL_DISABLED_SENTINEL)
+            else:
+                await self.db.delete_kv(KV_ICAL_URL)
+        self.invalidate()
 
     def invalidate(self) -> None:
         self._events_cache = None
         self._health_cache = None
+        if self._ical_client is not None:
+            self._ical_client.invalidate()
 
     def _list_sync(self, start: datetime, end: datetime, limit: int) -> list[dict[str, Any]]:
         service = build("calendar", "v3", credentials=self.tokens.credentials(), cache_discovery=False)
@@ -124,7 +195,7 @@ class GoogleCalendar:
         return list(resp.get("items", []))
 
     async def events_between(self, start: datetime, end: datetime, limit: int = 25) -> list[CalendarEvent]:
-        if not self.connected():
+        if not self.oauth_connected():
             raise CalendarUnavailable("not_connected")
         key = (start.isoformat(), end.isoformat())
         if self._events_cache and self._events_cache[1] == key and time.monotonic() - self._events_cache[0] < _EVENTS_TTL:
@@ -144,6 +215,39 @@ class GoogleCalendar:
         self._events_cache = (time.monotonic(), key, events)
         return events
 
+    async def all_events_between(
+        self, start: datetime, end: datetime, limit: int = 40
+    ) -> tuple[list[CalendarEvent], bool]:
+        """Merge events from Work OAuth Calendar and Personal Secret iCal feed.
+
+        Returns (events, any_source_succeeded) so callers never falsely report
+        "No meetings" when every connected calendar failed to respond.
+        """
+        merged: list[CalendarEvent] = []
+        any_ok = False
+        if self.oauth_connected():
+            try:
+                merged.extend(await self.events_between(start, end, limit=limit))
+                any_ok = True
+            except CalendarUnavailable:
+                pass
+        ical_url = await self.active_ical_url()
+        if ical_url:
+            try:
+                merged.extend(await self._ical().events_between(ical_url, start, end, limit=limit))
+                any_ok = True
+            except (CalendarUnavailable, ValueError) as exc:
+                log.warning("personal_ical_unavailable", reason=type(exc).__name__)
+        # Deduplicate identical title+start across feeds and sort chronologically
+        seen: set[tuple[str, str]] = set()
+        unique: list[CalendarEvent] = []
+        for ev in sorted(merged, key=lambda e: _event_sort_key(e, self.tz)):
+            sig = (ev.title.strip().lower(), _event_sort_key(ev, self.tz).isoformat())
+            if sig not in seen:
+                seen.add(sig)
+                unique.append(ev)
+        return unique[:limit], any_ok
+
     async def health(self) -> str:
         """ok | not_connected | api_disabled | reconnect | error (cached for a minute)."""
         if self._health_cache and time.monotonic() - self._health_cache[0] < _HEALTH_TTL:
@@ -157,15 +261,24 @@ class GoogleCalendar:
         self._health_cache = (time.monotonic(), result)
         return result
 
+    async def ical_health(self) -> str:
+        url = await self.active_ical_url()
+        if not url:
+            return "not_connected"
+        try:
+            await self._ical().fetch_raw(url)
+            return "ok"
+        except (CalendarUnavailable, ValueError):
+            return "error"
+
     async def agenda_lines(self, now: datetime | None = None, days: int = 2) -> list[str]:
-        """Today + tomorrow as short lines for prompts and briefs; [] when unavailable."""
-        if not self.connected():
+        """Upcoming meetings across Work OAuth + Personal iCal as short lines; [] when unavailable."""
+        if not await self.is_any_connected():
             return []
         local_now = (now or datetime.now(self.tz)).astimezone(self.tz)
         day0 = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        try:
-            events = await self.events_between(day0, day0 + timedelta(days=days))
-        except CalendarUnavailable:
+        events, any_ok = await self.all_events_between(day0, day0 + timedelta(days=days), limit=40)
+        if not any_ok:
             return []
         names = {0: "Today", 1: "Tomorrow"}
         lines: list[str] = []
