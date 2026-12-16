@@ -13,7 +13,7 @@ from openai import BadRequestError, InternalServerError, RateLimitError
 from emailbot.config import Settings
 from emailbot.db import Database, utc_now_iso
 from emailbot.llm.models import VipAckAnalysis
-from emailbot.llm.openrouter_catalog import rank_free_models
+from emailbot.llm.openrouter_catalog import CACHE_KV_KEY, rank_free_models
 from emailbot.llm.router import FreeLLMRouter, ModelTarget
 
 
@@ -87,7 +87,7 @@ async def test_router_cascades_groq_429_to_gemini_503_to_openrouter_to_ollama() 
 
         # Pre-seed OpenRouter catalog cache so no network call occurs
         await db.set_kv(
-            "openrouter_free_catalog_v1",
+            CACHE_KV_KEY,
             f'{{"fetched_at":"{utc_now_iso()}","privacy_mode":"strict","models":["vendor/free-1:free"]}}',
         )
 

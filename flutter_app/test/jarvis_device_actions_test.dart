@@ -72,6 +72,7 @@ void main() {
         final args = (call.arguments as Map).cast<String, dynamic>();
         return {'ok': true, 'message': 'Executed ${args['type']}'};
       }
+      if (call.method == 'startWakeWord') return 'ok';
       return true;
     });
   });
@@ -126,7 +127,7 @@ void main() {
     await c.toggleWakeWord(true);
     nativeCalls.clear();
 
-    await fromNative('onWakeWordHeard', 'Hey Jarvis show me directions to East Legon');
+    await fromNative('onPhrase', {'text': 'Hey Jarvis show me directions to East Legon'});
     await settle();
 
     final execCalls = nativeCalls.where((m) => m.method == 'executeDeviceAction').toList();
@@ -214,11 +215,11 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 250));
 
-    expect(find.text('HANDS EXECUTED'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('Done')), findsOneWidget);
     expect(find.text('Order: chicken jollof'), findsWidgets);
     expect(tester.takeException(), isNull);
 
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Order: chicken jollof'));
+    await tester.tap(find.text('Again'));
     await tester.pump(const Duration(milliseconds: 250));
     expect(reruns, hasLength(2));
     debugDefaultTargetPlatformOverride = null;

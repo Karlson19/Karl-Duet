@@ -174,7 +174,19 @@ def _preprocess_voice_pcm(pcm: Any, sample_rate: int = WHISPER_SAMPLE_RATE) -> A
     return x.astype(np.float32)
 
 
-def _transcribe_local_sync(audio_bytes: bytes, model_size: str) -> str:
+def _style_prompt(vocabulary: list[str]) -> str:
+    """Sentences, not a bare word list: given only a list, Whisper invents text out of noise."""
+    base = (
+        "Hey Jarvis, play Afrobeats on Spotify, book a Bolt to East Legon, call Mummy on MTN, "
+        "convert cedis to dollars, check emails and calendar."
+    )
+    names = [v for v in vocabulary if v.lower() not in base.lower()][:36]  # the prompt window is ~220 tokens
+    if not names:
+        return base
+    return f"{base} Did {', '.join(names)} reply about the SMSC bind and the sender ID?"
+
+
+def _transcribe_local_sync(audio_bytes: bytes, model_size: str, vocabulary: list[str] | None = None) -> str:
     model = _load_faster_whisper_model(model_size)
     audio = _preprocess_voice_pcm(_decode_audio_16k_mono(audio_bytes))
     if audio.size < WHISPER_SAMPLE_RATE // 4:  # under 0.25 s: nothing to transcribe
@@ -195,10 +207,7 @@ def _transcribe_local_sync(audio_bytes: bytes, model_size: str) -> str:
             "min_silence_duration_ms": 450,
             "speech_pad_ms": 250,
         },
-        initial_prompt=(
-            "Hey Jarvis, play Afrobeats on Spotify, book a Bolt ride to Tema, call Mummy on MTN, "
-            "order chicken jollof, directions to East Legon, check emails and calendar."
-        ),
+        initial_prompt=_style_prompt(vocabulary or []),
     )
     raw_parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
     return clean_spoken_transcript(" ".join(raw_parts))
@@ -209,12 +218,13 @@ async def transcribe_audio_local(
     *,
     filename: str = "voice.m4a",
     model_size: str | None = None,
+    vocabulary: list[str] | None = None,
 ) -> dict[str, str]:
     """Transcribe audio locally using SYSTRAN/faster-whisper (INT8 + Silero VAD + filler scrubber)."""
     if not audio_bytes:
         raise VoiceTranscriptionError("Audio payload is empty.")
     chosen = (model_size or local_whisper_model_name()).strip() or DEFAULT_WHISPER_MODEL
-    text = await asyncio.to_thread(_transcribe_local_sync, audio_bytes, chosen)
+    text = await asyncio.to_thread(_transcribe_local_sync, audio_bytes, chosen, vocabulary)
     return {"text": text, "provider": f"faster-whisper:{chosen}+silero-vad"}
 
 
@@ -235,6 +245,7 @@ async def transcribe_audio(
     audio_bytes: bytes,
     *,
     filename: str = "voice.m4a",
+    vocabulary: list[str] | None = None,
 ) -> dict[str, str]:
     """Transcribe speech 100% locally with SYSTRAN/faster-whisper (no cloud fallback)."""
     if not audio_bytes:
@@ -242,7 +253,7 @@ async def transcribe_audio(
     if not local_whisper_enabled():
         raise VoiceTranscriptionError("Voice transcription is turned off (LOCAL_WHISPER_ENABLED=false).")
     try:
-        return await transcribe_audio_local(audio_bytes, filename=filename)
+        return await transcribe_audio_local(audio_bytes, filename=filename, vocabulary=vocabulary)
     except ImportError as exc:
         raise VoiceTranscriptionError(
             "Local speech-to-text (faster-whisper) is not installed. "

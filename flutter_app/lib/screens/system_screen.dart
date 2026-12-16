@@ -4,6 +4,7 @@ import '../state/app_controller.dart';
 import '../theme/ops_theme.dart';
 import '../widgets/connections_card.dart';
 import '../widgets/ops_widgets.dart';
+import '../widgets/phone_setup.dart';
 
 class SystemScreen extends StatefulWidget {
   final AppController controller;
@@ -175,6 +176,25 @@ class _SystemScreenState extends State<SystemScreen> {
 
           ConnectionsCard(api: widget.controller.api),
           const SizedBox(height: 16),
+
+          if (widget.controller.phoneAbilities.isNotEmpty) ...[
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Phone control', style: theme.textTheme.titleMedium),
+                    const SizedBox(height: 4),
+                    Text('What Jarvis can do on this phone.', style: theme.textTheme.bodySmall),
+                    const SizedBox(height: 18),
+                    PhoneSetup(controller: widget.controller),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
 
           // Push Notifications & Live Testing Card
           Card(

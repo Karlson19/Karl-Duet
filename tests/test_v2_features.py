@@ -281,8 +281,8 @@ async def test_v2_api_endpoints_incidents_runbooks_magic_reply_search_shift_and_
         assert client.delete(f"/api/runbook/{rb_id}", headers=hdrs).status_code == 200
 
         # 8. Local faster-whisper Voice Transcription endpoint (local model mocked; no cloud call)
-        async def _fake_local(audio_bytes: bytes, *, filename: str = "voice.m4a", model_size=None):
-            assert audio_bytes == b"fake-audio-bytes" and filename == "clip.m4a"
+        async def _fake_local(audio_bytes: bytes, *, filename: str = "voice.m4a", model_size=None, vocabulary=None):
+            assert audio_bytes == b"fake-audio-bytes" and filename == "clip.m4a" and "GTBank" in vocabulary
             return {"text": "Did Eric email me today?", "provider": "faster-whisper:base.en+silero-vad"}
 
         with patch("emailbot.llm.voice.transcribe_audio_local", _fake_local):

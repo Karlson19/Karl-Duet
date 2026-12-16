@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -66,6 +66,12 @@ class AgentChatResult(BaseModel):
     suggested_action_label: str = Field(default="", max_length=80)
     highlights: list[str] = Field(default_factory=list)
     device_action: dict[str, Any] | None = None
+
+    @field_validator("device_action", mode="before")
+    @classmethod
+    def _drop_malformed_device_action(cls, value: Any) -> Any:
+        # Small models write "null", "none" or [] here; that shouldn't fail an otherwise good answer
+        return value if isinstance(value, dict) and value.get("type") else None
 
 
 class LLMCallResult(BaseModel, Generic[T]):

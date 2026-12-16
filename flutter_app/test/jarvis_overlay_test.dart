@@ -17,12 +17,20 @@ const _channel = MethodChannel('karl_duet/native');
 final List<String> _calls = [];
 final Map<String, Object?> _answers = {};
 
+int _turnId = 0;
+
+Future<void> _fromNative(String method, Object? args) =>
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+      _channel.name,
+      const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
+      (_) {},
+    );
+
 Map<String, Object?> _defaultAnswers() => {
-  'startRecording': false, // microphone permission not granted
-  'stopRecording': Uint8List(0),
+  'ask': false, // microphone permission not granted
   'getMicLevel': 0.5,
   'speak': false, // speakAndWait returns at once
-  'startWakeWord': true,
+  'startWakeWord': 'ok',
 };
 
 AppController _controller() {
@@ -112,6 +120,7 @@ void main() {
       _channel,
       (call) async {
         _calls.add(call.method);
+        if (call.method == 'ask') _turnId = (call.arguments as Map)['id'] as int;
         return _answers[call.method];
       },
     );
@@ -388,7 +397,7 @@ void main() {
       WidgetTester tester,
       Future<void> Function(AppController c) body,
     ) async {
-      _answers['startRecording'] = true;
+      _answers['ask'] = true;
       final c = AppController();
       try {
         await _pumpOverlay(tester, c);
@@ -406,34 +415,43 @@ void main() {
         await tester.tap(find.byType(JarvisOrb)); // starts listening
         await _frames(tester, 300);
         expect(c.jarvisPhase, 'listening');
-        expect(_calls, contains('startRecording'));
+        expect(_calls, contains('ask'));
         expect(_calls, contains('getMicLevel'));
-        expect(_calls, isNot(contains('stopRecording')));
+        expect(_calls, isNot(contains('finishAsk')));
 
         await tester.tap(find.byType(JarvisOrb)); // "I'm done"
         await _frames(tester, 400);
-        expect(_calls, contains('stopRecording'));
+        expect(_calls, contains('finishAsk'));
       });
     });
 
-    testWidgets('holding keeps listening past the 5.5s window until release', (tester) async {
+    testWidgets('holding keeps listening until release, however long that is', (tester) async {
       await runSession(tester, (c) async {
         final gesture = await tester.startGesture(tester.getCenter(find.byType(JarvisOrb)));
         await _frames(tester, 8000);
         expect(c.jarvisPhase, 'listening');
-        expect(_calls, isNot(contains('stopRecording')));
+        expect(_calls, isNot(contains('finishAsk')));
 
         await gesture.up();
         await _frames(tester, 400);
-        expect(_calls, contains('stopRecording'));
+        expect(_calls, contains('finishAsk'));
       });
     });
 
-    testWidgets('without a hold, the turn closes on its own after 5.5s', (tester) async {
+    testWidgets('a long question is never cut off; the phone says when it has ended', (tester) async {
       await runSession(tester, (c) async {
         await tester.tap(find.byType(JarvisOrb));
-        await _frames(tester, 6000);
-        expect(_calls, contains('stopRecording'));
+        await _frames(tester, 12000);
+        expect(c.jarvisPhase, 'listening');
+
+        await _fromNative('onPartial', {'text': 'what did Eric say about the'});
+        await _frames(tester, 300);
+        expect(find.text('what did Eric say about the'), findsOneWidget);
+
+        await _fromNative('onTurn', {'id': _turnId, 'text': 'stop'});
+        await _frames(tester, 400);
+        expect(c.jarvisActive, isFalse);
+        expect(c.jarvisHeard, 'stop');
       });
     });
   });

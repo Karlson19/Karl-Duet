@@ -547,6 +547,9 @@ class ChatTurn {
   final Map<String, dynamic>? deviceAction;
   final String providerTag;
   final DateTime timestamp;
+
+  /// Handled on the phone (messages, notifications, calls): never sent to the server as chat history.
+  final bool onPhone;
   bool actionExecuted;
   String deviceActionStatus;
   List<Map<String, dynamic>> deviceSuggestions;
@@ -559,6 +562,7 @@ class ChatTurn {
     this.suggestedActionLabel = '',
     this.deviceAction,
     this.providerTag = '',
+    this.onPhone = false,
     DateTime? timestamp,
     this.actionExecuted = false,
     this.deviceActionStatus = '',

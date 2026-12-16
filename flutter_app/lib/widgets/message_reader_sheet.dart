@@ -70,6 +70,7 @@ class _MessageReaderBodyState extends State<_MessageReaderBody> {
   bool _polishing = false;
   bool _sending = false;
   bool _recording = false;
+  ListeningTurn? _turn;
   bool _transcribing = false;
   bool _sharingImage = false;
   bool _showComposer = false;
@@ -94,6 +95,7 @@ class _MessageReaderBodyState extends State<_MessageReaderBody> {
 
   @override
   void dispose() {
+    if (_recording) NativeBridge.cancelListening();
     _notesCtrl.dispose();
     _draftCtrl.dispose();
     _findingsCtrl.dispose();
@@ -248,21 +250,20 @@ class _MessageReaderBodyState extends State<_MessageReaderBody> {
         _transcribing = true;
       });
       try {
-        final bytes = await NativeBridge.stopVoiceRecording();
-        if (bytes != null && bytes.isNotEmpty) {
-          final text = await widget.api.transcribeVoice(bytes);
-          if (text.isNotEmpty) {
-            setState(() => _notesCtrl.text = text);
-          }
-        }
+        await NativeBridge.finishListening();
+        final heard = await _turn!.heard;
+        final text = heard.text.isEmpty && heard.wav != null
+            ? await widget.api.transcribeVoice(heard.wav!)
+            : heard.text;
+        if (text.isNotEmpty && mounted) setState(() => _notesCtrl.text = text);
       } catch (e) {
         _snack('Voice error: $e');
       } finally {
         if (mounted) setState(() => _transcribing = false);
       }
     } else {
-      final ok = await NativeBridge.startVoiceRecording();
-      if (ok && mounted) {
+      _turn = await NativeBridge.listen(hold: true);
+      if (_turn != null && mounted) {
         HapticFeedback.mediumImpact();
         setState(() => _recording = true);
       } else {

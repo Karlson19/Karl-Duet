@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -22,11 +23,14 @@ log = get_logger(__name__)
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model_id}/endpoints"
-CACHE_KV_KEY = "openrouter_free_catalog_v1"
+CACHE_KV_KEY = "openrouter_free_catalog_v2"  # bump when ranking changes, so old picks are dropped
 
 # Preferred strong instruction-following families when ranking OpenRouter :free candidates
 PREFERRED_FAMILY_BONUSES: list[tuple[str, int]] = [
+    ("glm", 32),
     ("qwen", 30),
+    ("nemotron-3.5-super", 30),
+    ("gemma-4", 29),
     ("llama-3.3", 28),
     ("gpt-oss", 28),
     ("deepseek", 24),
@@ -114,10 +118,18 @@ def rank_free_models(
 
         # Skip vision-only / audio / tiny guard models for general email text JSON
         low = mid.lower()
-        if any(skip in low for skip in ("whisper", "guard", "embed", "tts", "vl-only")):
+        if any(skip in low for skip in ("whisper", "guard", "embed", "tts", "vl-only", "toolcall")):
             continue
+        if low.startswith("~"):  # "~family/latest" aliases repeat a model already in the list
+            continue
+        params = item.get("supported_parameters") or []
+        if params and not {"response_format", "structured_outputs"} & set(params):
+            continue  # every call here needs JSON back
 
         score = 0
+        size = re.search(r"[-_](\d+(?:\.\d+)?)b\b", low)
+        if size and float(size.group(1)) < 7:
+            score -= 40  # too small to reason about an inbox: last resort only
         for fam, bonus in PREFERRED_FAMILY_BONUSES:
             if fam in low:
                 score += bonus

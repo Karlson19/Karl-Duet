@@ -8,6 +8,7 @@ import respx
 
 from emailbot.config import Settings
 from emailbot.db import Database
+from emailbot.llm.openrouter_catalog import CACHE_KV_KEY
 from emailbot.llm.providers import PRESETS, pick_models
 from emailbot.llm.router import FreeLLMRouter
 
@@ -143,7 +144,7 @@ async def test_a_rate_limited_key_falls_through_to_the_next_key(db: Database) ->
 
     s = Settings(llm_provider_order="openrouter", openrouter_api_key="k1,k2", openrouter_fallback_models="m/free")
     await db.set_kv(
-        "openrouter_free_catalog_v1",
+        CACHE_KV_KEY,
         f'{{"fetched_at":"{utc_now_iso()}","privacy_mode":"strict","models":["m/free"]}}',
     )
     used: list[str] = []

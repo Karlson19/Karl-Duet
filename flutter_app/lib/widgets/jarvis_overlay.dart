@@ -91,7 +91,8 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
   bool _sessionStarted = false;
   bool _pressed = false;
   _PressMode _pressMode = _PressMode.none;
-  DateTime _pressedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _holdTimer;
+  bool _held = false;
 
   AppController get _c => widget.controller;
   bool get _voiceSupported => widget.voiceSupported ?? NativeBridge.isAndroid;
@@ -121,6 +122,7 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
   void dispose() {
     _c.removeListener(_onController);
     _levelTimer?.cancel();
+    _holdTimer?.cancel();
     _dragBack.dispose();
     _level.dispose();
     _drag.dispose();
@@ -172,7 +174,9 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
       return;
     }
     final phase = phaseOf(_c);
-    _pressedAt = DateTime.now();
+    _held = false;
+    _holdTimer?.cancel();
+    _holdTimer = Timer(kJarvisHoldThreshold, () => _held = true);
     setState(() => _pressed = true);
     HapticFeedback.selectionClick();
 
@@ -194,7 +198,8 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
 
   void _pressUp({bool cancelled = false}) {
     if (!_pressed) return;
-    final held = DateTime.now().difference(_pressedAt) >= kJarvisHoldThreshold;
+    _holdTimer?.cancel();
+    final held = _held;
     setState(() => _pressed = false);
     switch (_pressMode) {
       case _PressMode.start:
@@ -213,7 +218,6 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
   /// Screen readers send a single activation: treat it as a tap.
   void _semanticTap() {
     _pressDown();
-    _pressedAt = DateTime.now();
     _pressUp();
   }
 
@@ -342,6 +346,7 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
     final route = ModalRoute.of(context);
     final enter = route?.animation ?? kAlwaysCompleteAnimation;
     final hint = _hint(phase);
+    final live = phase == JarvisPhase.listening ? _c.voicePartial : '';
 
     final scrimIn = CurvedAnimation(
       parent: enter,
@@ -405,9 +410,11 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
                             animation: contentIn,
                             reduceMotion: reduceMotion,
                             child: _Captions(
-                              heard: _c.jarvisHeard,
-                              reply: _c.jarvisReply,
-                              dimmed: phase == JarvisPhase.listening,
+                              // While you talk, your words lead as they are heard; until then the
+                              // last exchange stays, dimmed
+                              heard: live.isEmpty ? _c.jarvisHeard : live,
+                              reply: live.isEmpty ? _c.jarvisReply : '',
+                              dimmed: phase == JarvisPhase.listening && live.isEmpty,
                               reduceMotion: reduceMotion,
                             ),
                           ),

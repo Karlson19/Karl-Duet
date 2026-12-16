@@ -620,6 +620,8 @@ class TelegramApprovalChannel:
             res = await self.pipeline.chat_with_agent(user_text)
             ans = str(res.get("answer") or "Done.").strip()
             hl = res.get("highlights") or []
+            if res.get("device_action"):  # only the phone app can do these; don't claim it happened
+                ans, hl = "That one needs your phone's hands. Ask me again in the Karl Duet app.", []
             hl_block = ("\n\n" + "\n".join(f"• {h}" for h in hl[:4])) if hl else ""
             await update.message.reply_text(f"{prefix}{ans}{hl_block}"[:3900])
         except Exception as exc:
@@ -637,7 +639,9 @@ class TelegramApprovalChannel:
         try:
             tg_file = await voice.get_file()
             raw_bytes = bytes(await tg_file.download_as_bytearray())
-            tr = await transcribe_audio(raw_bytes, filename="telegram_voice.ogg")
+            tr = await transcribe_audio(
+                raw_bytes, filename="telegram_voice.ogg", vocabulary=await self.pipeline.speech_vocabulary()
+            )
             transcript = str(tr.get("text") or "").strip()
             if not transcript:
                 await update.message.reply_text("Could not hear clear speech — try again!")

@@ -583,9 +583,16 @@ def create_api_app(
             raise HTTPException(status_code=413, detail="Audio clip too large (max 12MB).")
 
         try:
-            return await transcribe_audio(audio_bytes, filename=filename)
+            return await transcribe_audio(
+                audio_bytes, filename=filename, vocabulary=await pipeline.speech_vocabulary()
+            )
         except VoiceTranscriptionError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.get("/api/voice/vocabulary", dependencies=[Depends(require_auth)])
+    async def voice_vocabulary() -> dict[str, Any]:
+        """Names the phone's own recognizer should expect."""
+        return {"terms": await pipeline.speech_vocabulary()}
 
     @app.get("/api/incidents", dependencies=[Depends(require_auth)])
     async def list_incidents(hours: int = Query(default=24, ge=1, le=168)) -> dict[str, Any]:

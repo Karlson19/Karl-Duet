@@ -39,6 +39,8 @@ void main() {
         final id = (call.arguments as Map)['utteranceId'];
         scheduleMicrotask(() => fromNative('onTtsDone', id));
       }
+      if (call.method == 'startWakeWord') return 'ok';
+      if (call.method == 'abilities') return <String, bool>{};
       return true;
     });
   });
@@ -84,7 +86,7 @@ void main() {
     c.isChatThinking = true; // previous question still waiting on the server
     calls.clear();
 
-    await fromNative('onWakeWordHeard', "Hey Jarvis, what's the weather?");
+    await fromNative('onPhrase', {'text': "Hey Jarvis, what's the weather?"});
     await settle();
 
     expect(spoken(), ['Still working on your last question. Give me a second.']);
@@ -95,7 +97,7 @@ void main() {
     await c.toggleWakeWord(true);
     calls.clear();
 
-    await fromNative('onWakeWordHeard', "Hey Jarvis, what's the weather?");
+    await fromNative('onPhrase', {'text': "Hey Jarvis, what's the weather?"});
     await settle();
 
     expect(spoken(), ["I couldn't reach your server just now. Try again in a moment."]);

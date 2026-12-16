@@ -10,6 +10,7 @@ Security:
 
 from __future__ import annotations
 
+import asyncio
 import calendar as pycal
 import ipaddress
 import re
@@ -53,6 +54,8 @@ def validate_ical_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned:
         raise ValueError("Calendar iCal URL cannot be empty.")
+    if cleaned.lower().startswith("webcal://"):  # how Apple and Outlook share these links
+        cleaned = "https://" + cleaned[len("webcal://") :]
     parsed = urlparse(cleaned)
     if parsed.scheme != "https":
         raise ValueError("Calendar iCal URL must start with https://")
@@ -236,6 +239,7 @@ def _expand_rrule(
                 until_utc = _as_utc_dt(u_val, default_tz)
 
     byday_raw = [x.strip() for x in parts.get("BYDAY", "").split(",") if x.strip()]
+    bysetpos = [int(x) for x in parts.get("BYSETPOS", "").split(",") if x.strip().lstrip("+-").isdigit()]
     bymonthday_raw = [int(x) for x in parts.get("BYMONTHDAY", "").split(",") if x.strip().lstrip("-").isdigit()]
 
     win_start_utc = window_start.astimezone(timezone.utc)
@@ -336,8 +340,11 @@ def _expand_rrule(
                 dim = pycal.monthrange(anchor.year, anchor.month)[1]
                 if base_day.day <= dim:
                     cands.append(date(anchor.year, anchor.month, base_day.day))
+            cands = sorted(set(cands))
+            if bysetpos:  # "last weekday of the month" = all weekdays, then keep position -1
+                cands = sorted({cands[p - 1 if p > 0 else p] for p in bysetpos if p and abs(p) <= len(cands)})
             stop = False
-            for cd in sorted(set(cands)):
+            for cd in cands:
                 if not _consider(cd):
                     stop = True
                     break
@@ -436,22 +443,20 @@ def parse_ical_events(
                 val, is_all_day = p
                 key = val.isoformat() if is_all_day else _as_utc_dt(val, tz).strftime("%Y%m%dT%H%M%SZ")
                 overrides_by_uid.setdefault(uid, set()).add(key)
-                if not is_all_day and isinstance(val, datetime):
-                    overrides_by_uid[uid].add(val.astimezone(tz).date().isoformat())
 
     win_start_utc = window_start.astimezone(timezone.utc)
     win_end_utc = window_end.astimezone(timezone.utc)
     events: list[CalendarEvent] = []
 
-    for ev in raw_events:
+    def _add(ev: dict[str, Any]) -> None:
         if ev.get("status") == "CANCELLED":
-            continue
+            return
         dtstart_raw = ev.get("dtstart")
         if not dtstart_raw:
-            continue
+            return
         parsed_start = _parse_dt(dtstart_raw[0], dtstart_raw[1], tz)
         if not parsed_start:
-            continue
+            return
         start_val, all_day = parsed_start
 
         if ev.get("dtend"):
@@ -464,6 +469,9 @@ def parse_ical_events(
             end_val = start_val + (timedelta(days=1) if all_day else timedelta(hours=1))
 
         # Compute event duration
+        if isinstance(start_val, datetime) != isinstance(end_val, datetime):
+            # Some exporters end a timed event with a bare date (or the reverse)
+            end_val = start_val + (timedelta(days=1) if all_day else timedelta(hours=1))
         if all_day:
             assert isinstance(start_val, date) and isinstance(end_val, date)
             duration = max(timedelta(days=1), end_val - start_val)
@@ -480,9 +488,9 @@ def parse_ical_events(
                 pe = _parse_dt(ex_v, ex_p, tz)
                 if pe:
                     ev_val, ev_all_day = pe
+                    # Timed events go by exact instant: in our timezone an evening call in New York falls
+                    # on the next date, and excluding that date would hide the following day's call.
                     excluded.add(ev_val.isoformat() if ev_all_day else _as_utc_dt(ev_val, tz).strftime("%Y%m%dT%H%M%SZ"))
-                    if not ev_all_day and isinstance(ev_val, datetime):
-                        excluded.add(ev_val.astimezone(tz).date().isoformat())
             for inst_start, inst_end in _expand_rrule(
                 start_val, duration, all_day, ev["rrule"], window_start, window_end, tz, excluded
             ):
@@ -496,6 +504,12 @@ def parse_ical_events(
                 events.append(
                     CalendarEvent(title=title, start=start_val, end=end_val, all_day=all_day, location=location)
                 )
+
+    for raw_ev in raw_events:
+        try:
+            _add(raw_ev)
+        except Exception as exc:  # one broken event must not hide the rest of the calendar
+            log.warning("ical_event_skipped", error=type(exc).__name__)
 
     events.sort(key=lambda e: _as_utc_dt(e.start, tz))
     return events
@@ -555,5 +569,6 @@ class ICalCalendar:
         force: bool = False,
     ) -> list[CalendarEvent]:
         raw = await self.fetch_raw(url, force=force)
-        events = parse_ical_events(raw, start, end, self.tz)
+        # Years of events take a while to walk through; keep the bot responsive meanwhile
+        events = await asyncio.to_thread(parse_ical_events, raw, start, end, self.tz)
         return events[:limit]

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="jarvis_hands_label">Jarvis hands</string>
+    <string name="jarvis_hands_summary">Lets Jarvis type, press buttons and hear you in any app</string>
+    <string name="jarvis_hands_description">Turn this on so you can say \"Hey Jarvis\" anywhere, including during phone calls and with the app closed.\n\nJarvis uses it to type what you dictate, press a button you ask for (such as Speaker or Send), and show a small bar with what it heard. It looks at the screen only while carrying out something you asked for, never types into password fields, and keeps nothing it sees.</string>
+    <string name="jarvis_notifications_label">Jarvis notifications</string>
+</resources>

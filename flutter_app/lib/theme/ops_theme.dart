@@ -208,7 +208,7 @@ class OpsTheme {
 
   static ThemeData light() {
     const scheme = ColorScheme.light(
-      primary: Color(0xFFC95B3B),
+      primary: Color(0xFFB5492B),
       onPrimary: Colors.white,
       secondary: Color(0xFF2563EB),
       tertiary: OpsColors.healthy,
@@ -256,6 +256,14 @@ class OpsTheme {
           textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
         ),
       ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.selected) ? Colors.white : OpsColors.inkMutedLight),
+        trackColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.selected) ? const Color(0xFFB5492B) : OpsColors.surfaceElevatedLight),
+        trackOutlineColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.selected) ? Colors.transparent : OpsColors.inkMutedLight),
+      ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: OpsColors.inkLight,
@@ -267,7 +275,7 @@ class OpsTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: OpsColors.surfaceLight,
-        selectedColor: const Color(0xFFC95B3B).withValues(alpha: 0.12),
+        selectedColor: const Color(0xFFB5492B).withValues(alpha: 0.12),
         side: const BorderSide(color: OpsColors.borderLight),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: OpsColors.inkLight),
@@ -285,7 +293,7 @@ class OpsTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0xFFC95B3B), width: 1.2),
+          borderSide: const BorderSide(color: Color(0xFFB5492B), width: 1.2),
         ),
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       ),
@@ -329,9 +337,9 @@ class OpsTheme {
         fontWeight: FontWeight.w600,
         letterSpacing: -0.15,
       ),
-      bodyLarge: TextStyle(color: ink, fontSize: 15, height: 1.48),
-      bodyMedium: TextStyle(color: ink, fontSize: 13.5, height: 1.45),
-      bodySmall: TextStyle(color: muted, fontSize: 12, height: 1.4),
+      bodyLarge: TextStyle(color: ink, fontSize: 15, height: 1.48, letterSpacing: 0),
+      bodyMedium: TextStyle(color: ink, fontSize: 13.5, height: 1.45, letterSpacing: 0),
+      bodySmall: TextStyle(color: muted, fontSize: 12, height: 1.4, letterSpacing: 0.1),
       labelMedium: TextStyle(color: muted, fontSize: 11.5, fontWeight: FontWeight.w600, letterSpacing: 0.3),
       labelSmall: TextStyle(color: muted, fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.5),
     );

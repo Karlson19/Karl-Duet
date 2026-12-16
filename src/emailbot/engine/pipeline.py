@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import random
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -40,6 +42,18 @@ from emailbot.engine.incidents import (
     build_live_incidents,
     build_shift_handover,
 )
+from emailbot.engine.inbox_recall import (
+    CATEGORY_NAMES,
+    anchor_relative_days,
+    describe_repeats,
+    gmail_query,
+    group_similar,
+    is_work_question,
+    like_patterns,
+    rank_emails,
+    search_terms,
+    time_window,
+)
 from emailbot.engine.jarvis_actions import (
     answer_live_market,
     answer_web_search,
@@ -49,6 +63,7 @@ from emailbot.engine.jarvis_actions import (
     lookup_memory_default_sim,
     lookup_memory_phone,
     resolve_spotify_playable_uri,
+    sanitize_llm_device_action,
 )
 from emailbot.engine.jarvis_tools import (
     answer_ghana_news,
@@ -99,6 +114,7 @@ from emailbot.engine.rule_builder import (
     simulate_rule_against_history,
 )
 from emailbot.engine.rules import evaluate_vip_auto_ack_gates
+from emailbot.engine.speech_vocab import build_speech_vocabulary
 from emailbot.events import EventBus
 from emailbot.llm.models import AgentChatResult, DraftReplyResult, HumanTriageResult, VipAckAnalysis
 from emailbot.llm.router import AllLLMProvidersExhaustedError, FreeLLMRouter
@@ -112,6 +128,7 @@ from emailbot.security.prompt_guard import (
     detect_local_injection_signals,
     resolve_reply_cc,
     resolve_safe_reply_recipient,
+    wrap_untrusted_email,
 )
 from emailbot.security.sanitizer import sanitize_email_content
 
@@ -140,6 +157,13 @@ def _h(val: object) -> str:
 
 class RevisionUnavailableError(RuntimeError):
     """Raised when a draft revision can't be produced (all LLMs down); the draft is left unchanged."""
+
+
+def _to_local(moment: datetime, tz_name: str) -> datetime:
+    try:
+        return moment.astimezone(ZoneInfo(tz_name))
+    except (ZoneInfoNotFoundError, ValueError):
+        return moment.astimezone(timezone.utc)
 
 
 def compute_followup_remind_at(
@@ -186,6 +210,8 @@ class EmailPipeline:
         self.calendar: GoogleCalendar | None = None  # set by the app when Calendar is configured
         # Message IDs currently being processed; stops two overlapping polls handling the same email.
         self._in_flight: set[str] = set()
+        self._speech_vocab: tuple[datetime, list[str]] | None = None
+        self._chat_body_cache: dict[str, str] = {}  # message id -> cleaned text, for chat follow-ups
 
     def reload_rules(self, new_rules: RulesConfig) -> None:
         self.rules = new_rules
@@ -1331,6 +1357,195 @@ class EmailPipeline:
                         break
         return result
 
+    async def speech_vocabulary(self) -> list[str]:
+        """Names for speech recognition to expect, refreshed every 15 minutes."""
+        cached = self._speech_vocab
+        if cached is None or utc_now() - cached[0] > timedelta(minutes=15):
+            emails = await self.db.search_processed(start=utc_now() - timedelta(days=60), limit=2000)
+            cached = self._speech_vocab = (utc_now(), build_speech_vocabulary(self.rules, emails))
+        return cached[1]
+
+    def _chat_row(self, similar: list[dict[str, Any]]) -> str:
+        """One email (or a run of repeats) as a context line. Dates matter: "08:10" could be last Tuesday."""
+        row = similar[0]
+        try:
+            when = _to_local(datetime.fromisoformat(str(row["processed_at"])), self.settings.timezone)
+            stamp = when.strftime("%a %d %b %H:%M")
+        except ValueError:
+            stamp = str(row.get("processed_at"))[:16]
+        badge = CATEGORY_NAMES.get(str(row["category"]), str(row["category"]))
+        # Which routine reports repeated is noise; which nodes are down is the answer
+        repeats = f" (x{len(similar)} similar)" if badge == "FYI" and len(similar) > 1 else describe_repeats(similar)
+        summary = f" :: {str(row['summary'])[:160]}" if row.get("summary") else ""
+        return f"  - [{badge}] {stamp} | {row['sender']} | {str(row['subject'])[:90]}{repeats}{summary}"
+
+    async def _read_email_for_chat(self, message_id: str) -> str:
+        """Body of one email, cleaned and wrapped as untrusted. "" when it can't be read in time."""
+        if message_id in self._chat_body_cache:
+            return self._chat_body_cache[message_id]
+        try:
+            msg = await asyncio.wait_for(self.mail.get_message(message_id), timeout=4.0)
+        except Exception as exc:  # chat still works from the summary line
+            log.warning("chat_email_read_failed", error=type(exc).__name__)
+            return ""
+        if msg is None:
+            return ""
+        clean = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet, max_chars=1300)
+        received = _to_local(msg.received_at, self.settings.timezone)
+        sent = received.strftime("%a %d %b %H:%M")
+        text = wrap_untrusted_email(
+            sender=f"{msg.from_name or msg.from_email} (received {sent})",
+            to_list=msg.to_emails[:4],
+            cc_list=msg.cc_emails[:3],
+            subject=msg.subject,
+            body=anchor_relative_days(clean.text or msg.snippet, received),
+        )
+        if len(self._chat_body_cache) >= 64:
+            self._chat_body_cache.pop(next(iter(self._chat_body_cache)))
+        self._chat_body_cache[message_id] = text
+        return text
+
+    async def _recall_emails(
+        self, question: str, history: list[dict[str, str]], local_now: datetime
+    ) -> tuple[list[str], bool]:
+        """Context lines for the emails or period this question is about, and whether they answer it."""
+        window = time_window(question, local_now)
+        terms = search_terms(question, history)
+        lines: list[str] = []
+
+        hits: list[dict[str, Any]] = []
+        since = window.start if window else local_now - timedelta(days=90)
+        until = window.end if window else None
+        if terms:
+            rows = await self.db.search_processed(patterns=like_patterns(terms), start=since, end=until)
+            hits = [row for _, row in rank_emails(rows, terms)]
+        if not hits and re.search(r"\b(?:boss|manager|vips?)\b", question, re.IGNORECASE):
+            hits = await self.db.search_processed(categories=("vip",), start=since, end=until, limit=20)
+
+        if not hits and terms and is_work_question(question):
+            # Older than the bot, or archived before it ran: ask Gmail itself
+            query = gmail_query(terms, window)
+            try:
+                found = await asyncio.wait_for(self.mail.search_messages(query, 4), timeout=5.0) if query else []
+            except Exception as exc:
+                log.warning("chat_gmail_search_failed", error=type(exc).__name__)
+                found = []
+            hits = [
+                {
+                    "message_id": m.id, "sender": m.from_raw or m.from_email, "subject": m.subject,
+                    "summary": m.snippet, "category": "inbox", "processed_at": m.received_at.isoformat(),
+                }
+                for m in found
+            ]
+
+        if hits:
+            where = f" from {window.label}" if window else ""
+            lines.append(f"EMAILS MATCHING THIS QUESTION{where} (best match first, {len(hits)} found):")
+            lines += [self._chat_row(g) for g in group_similar(hits[:40], limit=8)]
+            lines += await self._full_text(hits[:2])
+        elif window is not None and (is_work_question(question) or not (terms or window.label == "today")):
+            rows = await self.db.search_processed(start=window.start, end=window.end, limit=600)
+            tally: dict[str, int] = {}
+            for row in rows:
+                name = CATEGORY_NAMES.get(str(row["category"]), str(row["category"]))
+                tally[name] = tally.get(name, 0) + 1
+            counts = ", ".join(f"{n} {name}" for name, n in tally.items()) or "none"
+            lines.append(f"EMAILS FROM {window.label.upper()}: {len(rows)} total ({counts}). Repeats grouped:")
+            lines += [self._chat_row(g) for g in group_similar(rows)]
+            lines += await self._full_text([r for r in rows if r["category"] == "vip"][:2])
+        else:
+            if terms and is_work_question(question):
+                lines.append(
+                    f"No email mentions {', '.join(terms)} by name. If the list below covers what was asked, "
+                    "answer from it; otherwise say nothing was found."
+                )
+            return lines, False
+        return lines, True
+
+    async def _full_text(self, rows: list[dict[str, Any]]) -> list[str]:
+        bodies = await asyncio.gather(*(self._read_email_for_chat(str(r["message_id"])) for r in rows))
+        found = [b for b in bodies if b]
+        return ["Full text of the best matches:", *found] if found else []
+
+    async def _build_chat_context(self, question: str, history: list[dict[str, str]]) -> str:
+        """What the model needs for this question, most relevant first, kept short so answers stay fast."""
+        local_now = _to_local(utc_now(), self.settings.timezone)
+        low_q = question.lower()
+        cal_days = 7 if re.search(
+            r"\b(?:calendar|meetings?|schedule|agenda|events?|week|weekend|busy|free|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b",
+            low_q,
+        ) else 2
+        agenda, (recalled, answered) = await asyncio.gather(
+            self.calendar_agenda(days=cal_days), self._recall_emails(question, history, local_now)
+        )
+        about_work = answered or is_work_question(question)
+
+        all_memories = await self.db.list_memories(limit=80)
+        rel_memories = select_relevant_memories(all_memories, query_text=question, limit=6)
+        open_tasks = await self.db.list_personal_tasks(status="open", limit=10)
+
+        # The model has no clock of its own: give it one for "how long until 6pm"-style questions
+        lines: list[str] = [f"Current local time: {local_now.strftime('%A %d %B %Y, %H:%M')} ({self.settings.timezone})"]
+        if agenda:
+            lines.append(f"Calendar (next {cal_days} days, read-only):")
+            lines.extend(f"  - {a}" for a in agenda[:20])
+        if rel_memories:
+            lines.append(format_memories_for_prompt(rel_memories))
+        if open_tasks:
+            lines.append(f"Open Personal Tasks & Reminders ({len(open_tasks)}):")
+            for t in open_tasks[:6]:
+                rem_tag = f" [due {t['remind_at'][:16]}]" if t.get("remind_at") else ""
+                lines.append(f"  - [{t['category']}/{t['priority']}] {t['title']}{rem_tag}")
+        if not about_work:
+            # Everyday question: no inbox at all. Faster, cheaper, and nothing to drag in off-topic.
+            return redact_for_cloud_llm("\n".join(lines)).text[:3000]
+
+        lines += recalled
+
+        metrics = await self.db.get_today_metrics()
+        pending = await self.db.list_open_pending_actions()
+        followups = await self.db.list_open_followups()
+        sla = await self.get_sla_radar()
+        lines.append(
+            f"Status: VIP Auto-Ack {'on' if self.settings.vip_auto_ack_enabled else 'off'} | "
+            f"Paused: {await self.is_paused()} | Watch Quiet: {await self.is_watch_quiet()} | Today's metrics (UTC): {metrics}"
+        )
+        if sla.get("items"):
+            lines.append(f"Boss SLA & Silence Risk ({sla['critical_count']} critical, {sla['elevated_count']} elevated):")
+            for item in sla["items"][:5]:
+                lines.append(
+                    f"  - [{item['risk'].upper()}] {item['person']} ({item['minutes_waiting']}m waiting) | {item['subject'][:55]}"
+                )
+        if pending:
+            lines.append(f"Open Pending Approvals/Countdowns ({len(pending)}):")
+            for p in pending[:8]:
+                lines.append(
+                    f"  - [{p.kind}/{p.status}] To: {p.recipient} | Subj: {p.subject[:60]} | Draft: {p.draft_body[:120]}"
+                )
+        if followups:
+            lines.append(f"Open Follow-Ups Awaiting Real Update ({len(followups)}):")
+            for f in followups[:8]:
+                lines.append(f"  - [{f.status}] {f.recipient} | {f.subject[:60]} | Acked: {f.acked_at}")
+        if re.search(r"\b(?:who|whose|whom|handles?|owner|responsible|contact)\b", low_q):
+            tribal = await self.db.list_tribal_owners(limit=15)
+            if tribal:
+                lines.append("NALO Tribal Owners (Who handles what):")
+                for tr in tribal[:8]:
+                    lines.append(
+                        f"  - {tr['topic_label']} -> {tr['owner_name']} <{tr['owner_email']}> ({tr['mention_count']}x)"
+                    )
+        if not answered:
+            # A quiet-looking boss email from yesterday matters more than the last 100 routine reports
+            urgent = await self.db.search_processed(
+                start=local_now - timedelta(days=3), categories=("vip", "noc_act_now"), limit=60
+            )
+            seen = {r["message_id"] for r in urgent}
+            recent = [r for r in await self.db.list_processed_messages(limit=120) if r["message_id"] not in seen]
+            lines.append("VIP and ACT NOW emails from the last 3 days, then the newest others (repeats grouped):")
+            lines += [self._chat_row(g) for g in group_similar(urgent + recent, limit=18)]
+            lines += await self._full_text([r for r in urgent if r["category"] == "vip"][:2])
+        return redact_for_cloud_llm("\n".join(lines)).text[:7500]
+
     async def chat_with_agent(
         self,
         message: str,
@@ -1391,7 +1606,12 @@ class EmailPipeline:
             except Exception:
                 pass
 
-        dev_res = detect_device_action(clean_msg, food_app_hint=food_hint, ride_app_hint=ride_hint)
+        dev_res = detect_device_action(
+            clean_msg,
+            food_app_hint=food_hint,
+            ride_app_hint=ride_hint,
+            now=_to_local(utc_now(), self.settings.timezone),
+        )
         if dev_res is not None:
             return await self._enrich_device_action(dev_res)
 
@@ -1425,94 +1645,10 @@ class EmailPipeline:
         if is_web_search_query(clean_msg):
             return await answer_web_search(llm=self.llm, user_query=clean_msg)
 
-        metrics = await self.db.get_today_metrics()
-        recent = await self.db.list_processed_messages(limit=35)
-        pending = await self.db.list_open_pending_actions()
-        followups = await self.db.list_open_followups()
-        all_memories = await self.db.list_memories(limit=80)
-        rel_memories = select_relevant_memories(all_memories, query_text=clean_msg, limit=6)
-        open_tasks = await self.db.list_personal_tasks(status="open", limit=10)
-        sla = await self.get_sla_radar()
-        tribal = await self.db.list_tribal_owners(limit=15)
-        paused = await self.is_paused()
-        quiet = await self.is_watch_quiet()
-
-        try:
-            local_now = utc_now().astimezone(ZoneInfo(self.settings.timezone))
-        except Exception:
-            local_now = utc_now()
-        lines: list[str] = [
-            # The model has no clock of its own: give it one for "how long until 6pm"-style questions
-            f"Current local time: {local_now.strftime('%A %d %B %Y, %I:%M %p')} ({self.settings.timezone})",
-            f"User: {self.settings.user_email} | VIP Auto-Ack: {self.settings.vip_auto_ack_enabled} | Paused: {paused} | Watch Quiet: {quiet}",
-            f"Today Metrics (UTC): {metrics}",
-        ]
-        low_q = clean_msg.lower()
-        cal_days = (
-            7
-            if any(
-                kw in low_q
-                for kw in (
-                    "calendar",
-                    "meeting",
-                    "schedule",
-                    "agenda",
-                    "event",
-                    "week",
-                    "weekend",
-                    "busy",
-                    "free",
-                    "monday",
-                    "tuesday",
-                    "wednesday",
-                    "thursday",
-                    "friday",
-                    "saturday",
-                    "sunday",
-                )
-            )
-            else 2
-        )
-        agenda = await self.calendar_agenda(days=cal_days)
-        if agenda:
-            lines.append(f"Calendar (next {cal_days} days, read-only):")
-            lines.extend(f"  - {a}" for a in agenda[:20])
-        if rel_memories:
-            lines.append(format_memories_for_prompt(rel_memories))
-        if open_tasks:
-            lines.append(f"Open Personal Tasks & Reminders ({len(open_tasks)}):")
-            for t in open_tasks[:6]:
-                rem_tag = f" [due {t['remind_at'][:16]}]" if t.get("remind_at") else ""
-                lines.append(f"  - [{t['category']}/{t['priority']}] {t['title']}{rem_tag}")
-        if sla.get("items"):
-            lines.append(f"Boss SLA & Silence Risk ({sla['critical_count']} critical, {sla['elevated_count']} elevated):")
-            for s in sla["items"][:5]:
-                lines.append(f"  - [{s['risk'].upper()}] {s['person']} ({s['minutes_waiting']}m waiting) | {s['subject'][:55]}")
-        if tribal:
-            lines.append("NALO Tribal Owners (Who handles what):")
-            for tr in tribal[:8]:
-                lines.append(f"  - {tr['topic_label']} -> {tr['owner_name']} <{tr['owner_email']}> ({tr['mention_count']}x)")
-
-        lines.append(f"Open Pending Approvals/Countdowns ({len(pending)}):")
-        for p in pending[:8]:
-            lines.append(
-                f"  - [{p.kind}/{p.status}] To: {p.recipient} | Subj: {p.subject[:60]} | Draft: {p.draft_body[:120]}"
-            )
-        lines.append(f"Open Follow-Ups Awaiting Real Update ({len(followups)}):")
-        for f in followups[:8]:
-            lines.append(f"  - [{f.status}] {f.recipient} | {f.subject[:60]} | Acked: {f.acked_at}")
-
-        lines.append(f"Recent Processed Emails (newest first, {len(recent)} shown):")
-        for r in recent[:25]:
-            summ = f" :: {r['summary'][:110]}" if r.get("summary") else ""
-            lines.append(
-                f"  - [{r['category']}] {r['processed_at'][11:19]} | {r['sender']} | {r['subject'][:65]}{summ}"
-            )
-
-        redacted_snapshot = redact_for_cloud_llm("\n".join(lines)).text
+        snapshot = await self._build_chat_context(clean_msg, history or [])
         sys_p, usr_p = build_agent_chat_prompts(
             persona=self.rules.persona,
-            context_snapshot=redacted_snapshot[:6200],
+            context_snapshot=snapshot,
             user_message=clean_msg,
             history=history or [],
         )
@@ -1521,13 +1657,23 @@ class EmailPipeline:
             user_prompt=usr_p,
             response_model=AgentChatResult,
             temperature=0.25,
+            fast=True,
         )
+        # The snapshot above holds text from strangers' emails, so the model's action is only a suggestion
+        device_action = sanitize_llm_device_action(res.data.device_action, message=clean_msg, history=history)
+        answer = res.data.answer
+        if device_action is None and res.data.device_action:
+            log.warning("llm_device_action_rejected", type=str(res.data.device_action.get("type"))[:30])
+            answer = "I couldn't match that to something I can safely do on your phone. Say who or what exactly, and I'll try again."
+        elif device_action is not None and device_action["type"] == "call_dial":
+            who = device_action["contact"] or device_action["number"]
+            answer = f"I've got {who} ready in your dialer. Tap call when you're ready."
         out: dict[str, Any] = {
-            "answer": res.data.answer,
+            "answer": answer,
             "suggested_action": res.data.suggested_action,
             "suggested_action_label": res.data.suggested_action_label,
             "highlights": res.data.highlights,
-            "device_action": res.data.device_action,
+            "device_action": device_action,
             "provider": res.provider,
             "model": res.model,
             "latency_ms": res.latency_ms,

@@ -373,6 +373,15 @@ class EmailBotApi {
     return (body['text'] ?? '').toString().trim();
   }
 
+  /// Client, system and people names the speech recognizer should expect.
+  Future<List<String>> getVoiceVocabulary() async {
+    final resp = await _client
+        .get(_uri('/api/voice/vocabulary'), headers: _headers)
+        .timeout(const Duration(seconds: 12));
+    final body = await _decode(resp);
+    return ((body['terms'] as List?) ?? const []).map((e) => e.toString()).toList();
+  }
+
   Future<List<IncidentItem>> getIncidents({int hours = 24}) async {
     final resp = await _client
         .get(_uri('/api/incidents', {'hours': '$hours'}), headers: _headers)

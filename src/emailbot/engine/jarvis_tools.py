@@ -402,6 +402,7 @@ Respond ONLY with valid JSON:
             user_prompt=user_prompt,
             response_model=PlannedScheduleResult,
             temperature=0.3,
+            fast=True,
         )
         blocks = res.data.blocks[:8]
         lines = [f"• {b.time} — {b.title}" for b in blocks]

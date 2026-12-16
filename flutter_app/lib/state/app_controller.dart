@@ -9,12 +9,15 @@ import '../models/models.dart';
 import '../services/emailbot_api.dart';
 import '../services/native_bridge.dart';
 import '../services/notification_service.dart';
+import 'dictation.dart';
+import 'local_commands.dart';
 
 const String _kPrefUrl = 'emailbot_base_url';
 const String _kPrefToken = 'emailbot_auth_token';
 const String _kPrefDark = 'emailbot_dark_mode';
 const String _kPrefWatchdog = 'karl_duet_watchdog_enabled';
 const String _kPrefAutoSpeak = 'karl_duet_tts_auto_speak';
+const String _kPrefWake = 'karl_duet_hey_jarvis';
 
 const String _kCompileUrl = String.fromEnvironment(
   'EMAILBOT_URL',
@@ -44,6 +47,35 @@ final jarvisMarkAllReadCommand = RegExp(
     r"^(?:please\s+)?mark\s+(?:all|everything)(?:\s+(?:my\s+)?(?:emails?|mail|inbox))?\s+(?:as\s+)?read(?:\s+please)?$");
 final jarvisSyncCommand = RegExp(r"^(?:please\s+)?(?:sync|refresh|check)\s+(?:my\s+|the\s+)?inbox(?:\s+now)?(?:\s+please)?$");
 
+/// "Hey Jarvis …", including the ways recognizers mishear it. Without "hey", only close spellings count.
+final jarvisWakePhrase = RegExp(
+    r"^(?:(?:hey|hi|ok|okay|yo)[\s,]+(?:jarvis|jervis|jarvas|javis|charvis|travis)|jarvis|jervis|javis|(?:hey\s+)?karl\s+duet)\b[,:.!?\s]*(.*)$",
+    caseSensitive: false,
+    dotAll: true);
+
+/// "Hey Jarvis" said part-way through a longer stretch of talk.
+final _wakeInside = RegExp(r'\b(?:hey|ok|okay)[\s,]+jarvis\b[,:.!?\s]*(.*)$', caseSensitive: false, dotAll: true);
+final _standDown = RegExp(r'^(?:please )?(?:stop listening|go to sleep|stand down|turn (?:yourself )?off)(?: (?:please|now))*$');
+
+/// A message Jarvis has read back and will send only after a yes.
+class MessageToConfirm {
+  final Map<String, dynamic> action;
+
+  /// Jarvis knows who, and is waiting to hear what to say.
+  final bool needsText;
+  final DateTime until;
+  const MessageToConfirm(this.action, {required this.needsText, required this.until});
+
+  String get app => action['type'] == 'whatsapp_draft' ? 'WhatsApp' : 'SMS';
+  String get to {
+    final name = (action['contact'] ?? '').toString();
+    return name.isEmpty ? (action['phone'] ?? '').toString() : name;
+  }
+
+  String get phone => (action['phone'] ?? '').toString();
+  String get text => (action['text'] ?? '').toString();
+}
+
 class AppController extends ChangeNotifier {
   late final EmailBotApi api;
   final NotificationService notifications = NotificationService();
@@ -54,6 +86,9 @@ class AppController extends ChangeNotifier {
   bool isPolling = false;
   bool isMarkingRead = false;
   bool isChatThinking = false;
+
+  /// The phone is carrying out what was just asked (sending a message can take a few seconds).
+  bool phoneBusy = false;
   bool isRecordingVoice = false;
   bool isTranscribingVoice = false;
   bool jarvisActive = false;
@@ -70,6 +105,29 @@ class AppController extends ChangeNotifier {
   /// After "Hey Jarvis" alone, how long the next phrase counts as the command.
   @visibleForTesting
   Duration wakeFollowupWindow = const Duration(seconds: 10);
+  Timer? _followupTimer;
+  Timer? _pillTimer;
+  String? _nextCommand;
+  bool _wakeWanted = false;
+  bool _inCall = false;
+
+  /// Words heard so far while the microphone is open.
+  String voicePartial = '';
+
+  /// What the user has allowed on this phone: mic, hands, notifications, onDeviceSpeech.
+  Map<String, bool> phoneAbilities = const {};
+
+  /// True while Jarvis types whatever is said into the open app.
+  bool dictating = false;
+  DictationSession _dictation = DictationSession();
+  String _heldWords = '';
+  bool _stopWakeAfterDictation = false;
+  Timer? _dictationTimer;
+  Future<void> _typing = Future.value();
+
+  MessageToConfirm? _messageToConfirm;
+  ListeningTurn? _capture;
+  DateTime? _vocabularyLoadedAt;
   bool pushNotificationsEnabled = true;
   bool watchdogEnabled = false;
   bool ttsAutoSpeak = false;
@@ -116,6 +174,11 @@ class AppController extends ChangeNotifier {
 
   AppController() {
     api = EmailBotApi(baseUrl: _kCompileUrl, authToken: _kCompileToken);
+    NativeBridge.onPhrase = _onPhrase;
+    NativeBridge.onPartial = _onPartial;
+    NativeBridge.onWakeStopped = _onWakeStopped;
+    NativeBridge.onAbilities = _onAbilities;
+    NativeBridge.onActionResult = _onActionResult;
   }
 
   bool get isConfigured => api.normalizedBaseUrl.isNotEmpty && api.authToken.trim().isNotEmpty;
@@ -141,6 +204,10 @@ class AppController extends ChangeNotifier {
 
     initialized = true;
     notifyListeners();
+
+    // Before anything that can wait on a prompt: after a restart in the background, hearing
+    // "Hey Jarvis" again is the reason this is running at all.
+    unawaited(_restoreVoice(wake: prefs.getBool(_kPrefWake) ?? false));
 
     await notifications.init(onAction: _handleNotificationAction);
     if (watchdogEnabled) {
@@ -223,6 +290,7 @@ class AppController extends ChangeNotifier {
         api.getSlaRadar().catchError((_) => SlaRadarData.fromJson(const {})),
         api.getPersonalTasks(status: 'open').catchError((_) => <PersonalTaskItem>[]),
       ]);
+      unawaited(_loadVocabulary());
       status = results[0] as BotStatus;
       inbox = results[1] as List<InboxItem>;
       pending = results[2] as List<PendingActionItem>;
@@ -575,12 +643,14 @@ class AppController extends ChangeNotifier {
       };
     }
 
+    // 1. Single-option confirmation ("yes", "yeah", "call her", "go ahead", "yes on MTN")
     if (suggestions.length == 1 &&
         RegExp(r'^(?:yes|yeah|yep|yup|sure|ok|okay|go\s+ahead|do\s+it|call(?:\s+(?:her|him|them|it|now))?)$')
             .hasMatch(strippedSim)) {
       return pickIndex(0);
     }
 
+    // 2. Ordinal / numeric picks ("1", "option 2", "call the first one", "pick number 2 on MTN")
     final ordPatterns = <int, RegExp>{
       0: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:1|one|first)(?:\s+one)?$'),
       1: RegExp(r'^(?:(?:option|number|choice|pick|select|call)\s+)*(?:the\s+)?(?:2|two|second)(?:\s+one)?$'),
@@ -593,6 +663,7 @@ class AppController extends ChangeNotifier {
       }
     }
 
+    // 3. Name match against suggestions ("mummy work", "call john osei on mtn")
     final cleanedTarget = strippedSim
         .replaceFirst(RegExp(r'^(?:call|dial|phone|ring|pick|choose|select|whatsapp)\s+'), '')
         .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
@@ -633,11 +704,32 @@ class AppController extends ChangeNotifier {
   /// Asks Jarvis and returns the answer it showed, or null if a previous question is still running.
   /// [speakReply]: null follows the Auto-Speak setting; voice questions pass true (voice in, voice
   /// out), and callers that speak the answer themselves (Jarvis mode, wake word) pass false.
-  Future<String?> sendChatMessage(String text, {bool? speakReply}) async {
+  Future<String?> sendChatMessage(String text, {bool? speakReply, bool inCall = false}) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty || isChatThinking) return null;
+    if (trimmed.isEmpty) return null;
     final speak = speakReply ?? ttsAutoSpeak;
 
+    // Anything the phone can do alone happens at once, even while a question is still loading
+    final job = _phoneJob(trimmed, inCall: inCall);
+    if (job != null) {
+      chatTurns.add(ChatTurn(role: 'user', text: trimmed, onPhone: true));
+      notifyListeners();
+      final before = _pendingDeviceSuggestions;
+      phoneBusy = true;
+      final String reply;
+      try {
+        reply = await job();
+      } finally {
+        phoneBusy = false;
+      }
+      final asked = _pendingDeviceSuggestions;
+      addPhoneReply(reply, suggestions: identical(before, asked) ? const [] : asked);
+      if (speak && !dictating) NativeBridge.speak(reply);
+      return reply;
+    }
+    if (isChatThinking) return null;
+
+    // Hands-free autonomous voice picker: if Jarvis just read numbered contact options, resolve locally in 0ms!
     final exp = _pendingSuggestionsExpiresAt;
     if (_pendingDeviceSuggestions.isNotEmpty && exp != null && DateTime.now().isBefore(exp)) {
       final picked = matchVoiceSuggestionPick(trimmed, _pendingDeviceSuggestions);
@@ -647,38 +739,36 @@ class AppController extends ChangeNotifier {
         chatTurns.add(ChatTurn(role: 'user', text: trimmed));
         if (picked['_cancel'] == true) {
           const msg = 'Cancelled.';
-          chatTurns.add(ChatTurn(role: 'assistant', text: msg, providerTag: 'jarvis_device · 0ms'));
+          chatTurns.add(ChatTurn(role: 'assistant', text: msg, providerTag: 'on your phone'));
           notifyListeners();
           if (speak) NativeBridge.speak(msg);
           return msg;
         }
         final action = (picked['action'] as Map).map((k, v) => MapEntry(k.toString(), v));
-        final execRes = await NativeBridge.executeDeviceAction(action);
-        final ok = execRes['ok'] == true;
-        final statusMsg = (execRes['message'] ?? '').toString().trim();
-        final spokenMsg = (execRes['spoken'] ?? '').toString().trim();
-        final replyText = spokenMsg.isNotEmpty
-            ? spokenMsg
-            : (statusMsg.isNotEmpty ? statusMsg : 'Calling ${picked['spoken_name']}.');
+        final execRes = await _runPhoneAction(action);
+        final said = _wordsFor(execRes);
+        final replyText = said.isNotEmpty ? said : 'Calling ${picked['spoken_name']}.';
         chatTurns.add(
           ChatTurn(
             role: 'assistant',
             text: replyText,
             deviceAction: action,
-            providerTag: 'jarvis_device · 1ms',
-            actionExecuted: ok,
-            deviceActionStatus: statusMsg,
+            providerTag: 'on your phone',
+            onPhone: true,
+            actionExecuted: execRes['ok'] == true && !awaitingVoiceReply,
+            deviceActionStatus: (execRes['message'] ?? '').toString().trim(),
           ),
         );
         notifyListeners();
         if (speak) NativeBridge.speak(replyText);
         return replyText;
       }
+      // Unrelated new question: clear stale suggestions and proceed normally
       _pendingDeviceSuggestions = const [];
       _pendingSuggestionsExpiresAt = null;
     }
 
-    final historyPayload = chatTurns.map((t) => t.toHistoryJson()).toList();
+    final historyPayload = chatTurns.where((t) => !t.onPhone).map((t) => t.toHistoryJson()).toList();
     chatTurns.add(ChatTurn(role: 'user', text: trimmed));
     isChatThinking = true;
     notifyListeners();
@@ -694,7 +784,7 @@ class AppController extends ChangeNotifier {
       final rawDeviceAction = resp['device_action'];
       Map<String, dynamic>? deviceAction;
       if (rawDeviceAction is Map && rawDeviceAction.isNotEmpty) {
-        deviceAction = rawDeviceAction.map((k, v) => MapEntry(k.toString(), v));
+        deviceAction = _safeServerAction(rawDeviceAction.map((k, v) => MapEntry(k.toString(), v)));
       }
       var effectiveAnswer = answerText;
       var turn = ChatTurn(
@@ -708,21 +798,14 @@ class AppController extends ChangeNotifier {
       );
       chatTurns.add(turn);
       if (deviceAction != null) {
-        final execRes = await NativeBridge.executeDeviceAction(deviceAction);
-        final ok = execRes['ok'] == true;
+        final execRes = await _runPhoneAction(deviceAction);
+        final ok = execRes['ok'] == true && !awaitingVoiceReply;
         final statusMsg = (execRes['message'] ?? '').toString().trim();
         final spokenOverride = (execRes['spoken'] ?? '').toString().trim();
-        final suggestions = _parseDeviceSuggestions(execRes['suggestions']);
+        final suggestions = _pendingDeviceSuggestions;
         turn.actionExecuted = ok;
         turn.deviceActionStatus = statusMsg;
         turn.deviceSuggestions = suggestions;
-        if (suggestions.isNotEmpty) {
-          _pendingDeviceSuggestions = suggestions;
-          _pendingSuggestionsExpiresAt = DateTime.now().add(const Duration(seconds: 90));
-        } else {
-          _pendingDeviceSuggestions = const [];
-          _pendingSuggestionsExpiresAt = null;
-        }
         if (execRes['override_answer'] == true && statusMsg.isNotEmpty) {
           effectiveAnswer = statusMsg;
           turn = ChatTurn(
@@ -775,6 +858,147 @@ class AppController extends ChangeNotifier {
     return externalTypes.contains((action['type'] ?? '').toString());
   }
 
+  // --- Things the phone does by itself ---
+
+  /// What [text] asks the phone to do, or null when it is a question for the server.
+  Future<String> Function()? _phoneJob(String text, {required bool inCall}) {
+    final waiting = messageToConfirm;
+    if (waiting != null) {
+      final (reply, words) = parseMessageReply(text);
+      if (reply == MessageReply.cancel) return () async => cancelMessage();
+      if (reply == MessageReply.change) return () => _reword(waiting, words);
+      if (waiting.needsText) return () => _reword(waiting, text.replaceFirst(_tellThem, ''));
+      if (reply == MessageReply.send) return confirmMessage;
+      _messageToConfirm = null; // a new subject: a later "yes" must not send the old message
+    }
+    final kind = _messageKindToAddress;
+    if (kind != null) {
+      _messageKindToAddress = null;
+      if (parseMessageReply(text).$1 == MessageReply.cancel) return () async => 'Okay.';
+      final to = parseLocalCommand(text, inCall: inCall) == null ? parseRecipient(text) : null;
+      if (to != null) {
+        return () async => _wordsFor(await _runPhoneAction(
+            {'type': kind, 'contact': to.contact, 'phone': to.phone, 'text': to.text}));
+      }
+    }
+    return switch (parseLocalCommand(text, inCall: inCall)) {
+      null => null,
+      PhoneCommand(:final action) when action['contact'] == '' && action['phone'] == '' => () async {
+          _askWho((action['type'] ?? '').toString());
+          return 'Who should I message?';
+        },
+      PhoneCommand(:final action) => () async => _wordsFor(await _runPhoneAction(action)),
+      StartDictation(:final app) => () => startDictation(app: app),
+      TypeWords(:final words) => () async => switch (await NativeBridge.typeText(words)) {
+            TypeResult.done => 'Typed.',
+            TypeResult.noField => 'Tap where you want it first, then ask me again.',
+            TypeResult.password => "I don't type into password boxes.",
+            TypeResult.noHands => _kNeedsHands,
+          },
+    };
+  }
+
+  static const _kNeedsHands = 'Switch on Jarvis hands first. It is under System, Phone control.';
+  static final _tellThem = RegExp(r'^(?:tell|ask) (?:him|her|them)(?: that)?\s+', caseSensitive: false);
+
+  /// The message waiting for a yes, if any.
+  MessageToConfirm? get messageToConfirm {
+    final m = _messageToConfirm;
+    return m != null && DateTime.now().isBefore(m.until) ? m : null;
+  }
+
+  /// "Send a WhatsApp message" without a name: the kind of message, while waiting to hear who it is for.
+  String? _messageKind;
+  DateTime _messageKindUntil = DateTime.fromMillisecondsSinceEpoch(0);
+
+  String? get _messageKindToAddress =>
+      DateTime.now().isBefore(_messageKindUntil) ? _messageKind : null;
+  set _messageKindToAddress(String? kind) => _messageKind = kind;
+
+  void _askWho(String kind) {
+    _messageKind = kind;
+    _messageKindUntil = DateTime.now().add(const Duration(seconds: 60));
+  }
+
+  /// Jarvis asked something ("Send it?", "Which Ama?") and the next thing said answers it.
+  bool get awaitingVoiceReply =>
+      messageToConfirm != null || _messageKindToAddress != null || _pendingDeviceSuggestions.isNotEmpty;
+
+  Future<String> confirmMessage() async {
+    final m = messageToConfirm;
+    if (m == null || m.needsText) return 'There is no message waiting.';
+    _messageToConfirm = null;
+    notifyListeners();
+    return _wordsFor(await _runPhoneAction(m.action));
+  }
+
+  /// Adds what the phone answered to the chat, as if Jarvis had said it.
+  void addPhoneReply(String text, {List<Map<String, dynamic>> suggestions = const []}) {
+    chatTurns.add(ChatTurn(
+      role: 'assistant',
+      text: text,
+      providerTag: 'on your phone',
+      onPhone: true,
+      deviceSuggestions: suggestions,
+    ));
+    notifyListeners();
+  }
+
+  String cancelMessage() {
+    _messageToConfirm = null;
+    notifyListeners();
+    return 'Okay, not sent.';
+  }
+
+  Future<String> _reword(MessageToConfirm m, String text) async =>
+      _wordsFor(await _runPhoneAction({...m.action, 'text': text.trim()}..remove('confirmed')));
+
+  static String _wordsFor(Map<String, dynamic> result) {
+    final spoken = (result['spoken'] ?? '').toString().trim();
+    return spoken.isNotEmpty ? spoken : (result['message'] ?? '').toString().trim();
+  }
+
+  Future<Map<String, dynamic>> _runPhoneAction(Map<String, dynamic> action) async {
+    final result = await NativeBridge.executeDeviceAction(action);
+    _noteResult(result);
+    return result;
+  }
+
+  void _noteResult(Map<String, dynamic> result) {
+    _pendingDeviceSuggestions = _parseDeviceSuggestions(result['suggestions']);
+    _pendingSuggestionsExpiresAt =
+        _pendingDeviceSuggestions.isEmpty ? null : DateTime.now().add(const Duration(seconds: 90));
+    final next = result['action'];
+    final needsText = result['needs_text'] == true;
+    _messageToConfirm = next is Map && (needsText || result['needs_confirm'] == true)
+        ? MessageToConfirm(
+            next.map((k, v) => MapEntry(k.toString(), v)),
+            needsText: needsText,
+            until: DateTime.now().add(const Duration(seconds: 90)),
+          )
+        : null;
+  }
+
+  /// Emails can talk an AI into things, so what comes back from the server never gets to send a
+  /// message unasked or reach the controls that only your own words may use.
+  static Map<String, dynamic>? _safeServerAction(Map<String, dynamic> action) {
+    const onlyOnYourWord = {
+      'call_control', 'press', 'toggle', 'screen', 'new_note', 'phone_info', 'contact_number', //
+    };
+    if (onlyOnYourWord.contains(action['type'])) return null;
+    return action..remove('confirmed');
+  }
+
+  /// Something that had to wait for a permission prompt has now finished.
+  void _onActionResult(Map<String, dynamic> result) {
+    if (_disposed) return;
+    _noteResult(result);
+    final reply = _wordsFor(result);
+    if (reply.isEmpty) return;
+    addPhoneReply(reply);
+    unawaited(NativeBridge.speak(reply));
+  }
+
   static List<Map<String, dynamic>> _parseDeviceSuggestions(dynamic raw) {
     if (raw is! List) return const [];
     final out = <Map<String, dynamic>>[];
@@ -794,18 +1018,11 @@ class AppController extends ChangeNotifier {
   Future<String> executeDeviceActionForTurn(ChatTurn turn, {Map<String, dynamic>? overrideAction}) async {
     final action = overrideAction ?? turn.deviceAction;
     if (action == null || action.isEmpty) return 'No device action attached.';
-    final execRes = await NativeBridge.executeDeviceAction(action);
-    turn.actionExecuted = execRes['ok'] == true;
+    final execRes = await _runPhoneAction(action);
+    turn.actionExecuted = execRes['ok'] == true && !awaitingVoiceReply;
     turn.deviceActionStatus = (execRes['message'] ?? '').toString();
-    final nextSug = _parseDeviceSuggestions(execRes['suggestions']);
-    if (nextSug.isNotEmpty) {
-      turn.deviceSuggestions = nextSug;
-      _pendingDeviceSuggestions = nextSug;
-      _pendingSuggestionsExpiresAt = DateTime.now().add(const Duration(seconds: 90));
-    } else if (turn.actionExecuted) {
-      turn.deviceSuggestions = const [];
-      _pendingDeviceSuggestions = const [];
-      _pendingSuggestionsExpiresAt = null;
+    if (_pendingDeviceSuggestions.isNotEmpty || turn.actionExecuted) {
+      turn.deviceSuggestions = _pendingDeviceSuggestions;
     }
     notifyListeners();
     return turn.deviceActionStatus.isNotEmpty
@@ -845,8 +1062,19 @@ class AppController extends ChangeNotifier {
     return result;
   }
 
-  void clearChat() {
+  /// Starts a fresh page and returns the old one, so it can be put back with [restoreChat].
+  List<ChatTurn> clearChat() {
+    final old = List.of(chatTurns);
     chatTurns.clear();
+    _messageToConfirm = null;
+    _messageKind = null;
+    _pendingDeviceSuggestions = const [];
+    notifyListeners();
+    return old;
+  }
+
+  void restoreChat(List<ChatTurn> old) {
+    chatTurns.insertAll(0, old);
     notifyListeners();
   }
 
@@ -897,37 +1125,45 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> startVoiceCapture() async {
-    final ok = await NativeBridge.startVoiceRecording();
-    isRecordingVoice = ok;
+    voicePartial = '';
+    _capture = await NativeBridge.listen(hold: true);
+    isRecordingVoice = _capture != null;
     notifyListeners();
-    return ok;
+    return isRecordingVoice;
   }
 
   Future<String?> stopVoiceAndTranscribe() async {
-    if (!isRecordingVoice) return null;
+    final turn = _capture;
+    if (turn == null || !isRecordingVoice) return null;
+    _capture = null;
     isRecordingVoice = false;
     isTranscribingVoice = true;
     notifyListeners();
     try {
-      final bytes = await NativeBridge.stopVoiceRecording();
-      if (bytes == null || bytes.isEmpty) return null;
-      return await api.transcribeVoice(bytes);
+      await NativeBridge.finishListening();
+      return await _wordsOf(await turn.heard);
     } finally {
+      voicePartial = '';
       isTranscribingVoice = false;
       notifyListeners();
     }
   }
 
-  Future<String> stopVoiceAndAskDuet() async {
-    final text = await stopVoiceAndTranscribe();
-    if (text == null || text.isEmpty) {
-      NativeBridge.speak("I didn't catch that.");
-      return 'No speech captured — hold mic and speak clearly.';
-    }
-    // You asked out loud, so the answer is spoken even with Auto-Speak off
-    final answer = await sendChatMessage(text, speakReply: true);
-    if (answer == null) NativeBridge.speak(_kBusyAnswer);
-    return text;
+  Future<void> cancelVoiceCapture() async {
+    _capture = null;
+    isRecordingVoice = false;
+    voicePartial = '';
+    notifyListeners();
+    await NativeBridge.cancelListening();
+  }
+
+  /// The phone's own words when it found any (a fraction of a second), else the server's Whisper.
+  Future<String> _wordsOf(HeardTurn turn) async {
+    final wav = turn.wav;
+    if (turn.text.isNotEmpty || wav == null || wav.isEmpty) return turn.text;
+    jarvisSubtitle = 'Transcribing on your server…';
+    notifyListeners();
+    return (await api.transcribeVoice(wav)).trim();
   }
 
   Future<void> speakText(String text) => NativeBridge.speak(text);
@@ -944,7 +1180,6 @@ class AppController extends ChangeNotifier {
 
   bool _jarvisSkipBriefing = false;
   bool _jarvisHolding = false;
-  bool _jarvisEndTurn = false;
   Future<void>? _jarvisLoop;
 
   /// True while the user presses and holds the orb to keep talking.
@@ -959,7 +1194,6 @@ class AppController extends ChangeNotifier {
     if (jarvisActive || _jarvisLoop != null) return;
     jarvisHeard = '';
     jarvisReply = '';
-    _jarvisEndTurn = false;
     _jarvisSkipBriefing = !briefing;
     final loop = startJarvisMorningMode();
     _jarvisSkipBriefing = false;
@@ -976,6 +1210,7 @@ class AppController extends ChangeNotifier {
   /// release. Pressing while Jarvis speaks interrupts it.
   void beginJarvisHold() {
     _jarvisHolding = true;
+    if (isRecordingVoice) NativeBridge.holdListening(true);
     if (jarvisActive && jarvisPhase == 'speaking') {
       NativeBridge.stopSpeaking();
     }
@@ -986,14 +1221,12 @@ class AppController extends ChangeNotifier {
   /// what was said goes to Jarvis.
   void endJarvisHold({required bool submit}) {
     _jarvisHolding = false;
-    if (submit) _jarvisEndTurn = true;
+    if (isRecordingVoice) submit ? NativeBridge.finishListening() : NativeBridge.holdListening(false);
     notifyListeners();
   }
 
   /// Ends the current listening turn early ("I'm done talking").
-  void finishJarvisTurn() {
-    _jarvisEndTurn = true;
-  }
+  void finishJarvisTurn() => NativeBridge.finishListening();
 
   /// Cuts Jarvis off mid-sentence; the session moves on to listening.
   Future<void> interruptJarvis() => NativeBridge.stopSpeaking();
@@ -1209,16 +1442,14 @@ class AppController extends ChangeNotifier {
     return buf.toString();
   }
 
-  /// Zero-Click Hands-Free Jarvis Loop: Speak Brief -> Listen 5.5s -> Whisper -> Execute/Answer -> Speak -> Repeat!
+  /// Hands-free conversation: speak the brief, listen until you pause, answer, and listen again.
   Future<void> startJarvisMorningMode() async {
     if (jarvisActive) return;
     jarvisActive = true;
     jarvisPhase = 'speaking';
     jarvisSubtitle = 'Delivering live morning brief…';
     notifyListeners();
-    // Jarvis mode records with the mic itself: keep the wake-word recognizer off until it ends
-    _wakeFollowupUntil = null;
-    if (wakeWordEnabled) await NativeBridge.pauseWakeWord(true);
+    _closeFollowup();
 
     try {
       await _jarvisSay(_jarvisSkipBriefing ? '' : buildSpokenBriefingScript());
@@ -1226,49 +1457,29 @@ class AppController extends ChangeNotifier {
       var emptyTurns = 0;
       while (jarvisActive && !_disposed) {
         jarvisPhase = 'listening';
-        _jarvisEndTurn = false;
+        voicePartial = '';
         jarvisSubtitle = 'Listening… speak naturally (say "stop" to finish)';
         notifyListeners();
 
-        final started = await startVoiceCapture();
-        if (!started || !jarvisActive) {
+        // The phone decides when you have finished: at your first real pause, however long you talk
+        final turn = await NativeBridge.listen(hold: _jarvisHolding);
+        if (turn == null || !jarvisActive) {
+          if (turn != null) await NativeBridge.cancelListening();
           jarvisSubtitle = 'Microphone permission required — tap Mic once to grant.';
           break;
         }
-
-        var heardSpeech = false;
-        var quietTicks = 0;
-        for (var tick = 0;
-            (tick < 22 || (_jarvisHolding && tick < 240)) &&
-                !_jarvisEndTurn &&
-                jarvisActive &&
-                isRecordingVoice;
-            tick++) {
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-          if (!_jarvisHolding && tick >= 2) {
-            final lvl = await NativeBridge.getMicLevel();
-            if (lvl >= 0.34) {
-              heardSpeech = true;
-              quietTicks = 0;
-            } else if (heardSpeech && lvl <= 0.18) {
-              quietTicks++;
-              if (quietTicks >= 5) {
-                break;
-              }
-            }
-          }
-        }
-        if (!jarvisActive) {
-          if (isRecordingVoice) await NativeBridge.stopVoiceRecording();
-          isRecordingVoice = false;
-          break;
-        }
+        isRecordingVoice = true;
+        notifyListeners();
+        final heard = await turn.heard;
+        isRecordingVoice = false;
+        voicePartial = '';
+        if (!jarvisActive) break;
 
         jarvisPhase = 'thinking';
-        jarvisSubtitle = 'Transcribing on your server…';
+        jarvisSubtitle = 'Working on it…';
         notifyListeners();
 
-        final spoken = (await stopVoiceAndTranscribe() ?? '').trim();
+        final spoken = await _wordsOf(heard);
         if (!jarvisActive) break;
 
         if (spoken.isEmpty) {
@@ -1298,30 +1509,17 @@ class AppController extends ChangeNotifier {
           break;
         }
 
-        // Fast hands-free voice shortcuts!
-        String replyToSpeak;
-        // Shortcuts fire only when the whole sentence IS the command: "who's the sender?" used to
-        // match 'send' and approve the first pending reply.
-        if (jarvisMarkAllReadCommand.hasMatch(low)) {
-          replyToSpeak = await markInboxRead(scope: 'all_inbox');
-        } else if (jarvisSyncCommand.hasMatch(low)) {
-          replyToSpeak = await triggerManualPoll();
-        } else if (jarvisCancelCommand.hasMatch(low) && pending.isNotEmpty) {
-          replyToSpeak = await cancelAction(pending.first.id);
-        } else if (jarvisSendCommand.hasMatch(low) && pending.isNotEmpty) {
-          replyToSpeak = await sendAction(pending.first.id);
-        } else if (low.startsWith('watch ') || low.contains('watch mission')) {
-          final m = await createWatchMission(instruction: spoken);
-          replyToSpeak = 'Watch mission activated: ${m.title}.';
-        } else {
-          replyToSpeak = await sendChatMessage(spoken, speakReply: false) ?? _kBusyAnswer;
-        }
+        final replyToSpeak = await _spokenShortcut(spoken, emailReplies: true) ??
+            await sendChatMessage(spoken, speakReply: false) ??
+            _kBusyAnswer;
 
+        if (dictating) break; // what comes next is typing, not a question
         if (!jarvisActive) break;
         jarvisPhase = 'speaking';
         jarvisSubtitle = replyToSpeak;
         notifyListeners();
         await _jarvisSay(replyToSpeak);
+        if (awaitingVoiceReply) continue;
         final lastTurn = chatTurns.isNotEmpty ? chatTurns.last : null;
         final lastAction = lastTurn?.deviceAction;
         if (lastTurn != null &&
@@ -1338,8 +1536,26 @@ class AppController extends ChangeNotifier {
       jarvisPhase = 'idle';
       isRecordingVoice = false;
       if (!_disposed) notifyListeners();
-      await _resumeWakeWord();
+      _showWakeIdle();
     }
+  }
+
+  /// Commands that work in every voice mode, or null. A shortcut fires only when the whole sentence
+  /// is the command: "who's the sender?" once matched "send" and approved a pending reply.
+  Future<String?> _spokenShortcut(String spoken, {required bool emailReplies}) async {
+    if (messageToConfirm != null) return null; // "send it" means that message
+    final low = voiceCommandText(spoken);
+    if (jarvisMarkAllReadCommand.hasMatch(low)) return markInboxRead(scope: 'all_inbox');
+    if (jarvisSyncCommand.hasMatch(low)) return triggerManualPoll();
+    if (emailReplies && pending.isNotEmpty) {
+      if (jarvisCancelCommand.hasMatch(low)) return cancelAction(pending.first.id);
+      if (jarvisSendCommand.hasMatch(low)) return sendAction(pending.first.id);
+    }
+    if (low.startsWith('watch ') || low.contains('watch mission')) {
+      final m = await createWatchMission(instruction: spoken);
+      return 'Watch mission activated: ${m.title}.';
+    }
+    return null;
   }
 
   Future<void> stopJarvisMode() async {
@@ -1347,7 +1563,7 @@ class AppController extends ChangeNotifier {
     jarvisPhase = 'idle';
     if (isRecordingVoice) {
       isRecordingVoice = false;
-      await NativeBridge.stopVoiceRecording();
+      await NativeBridge.cancelListening();
     }
     await NativeBridge.stopSpeaking();
     notifyListeners();
@@ -1461,136 +1677,351 @@ class AppController extends ChangeNotifier {
     await refreshAll(silent: true);
   }
 
-  // --- Always-Active 'Hey Jarvis' Wake-Word Mode (Android Native SpeechRecognizer) ---
+  // --- "Hey Jarvis": always listening, on the phone ---
 
-  Future<bool> toggleWakeWord(bool enabled) async {
+  Future<void> _restoreVoice({required bool wake}) async {
+    if (!NativeBridge.isAndroid) return;
+    phoneAbilities = await NativeBridge.abilities();
+    if (wake) await toggleWakeWord(true);
+    if (!_disposed) notifyListeners();
+  }
+
+  /// [remember]: keep this choice after the app or the phone restarts.
+  Future<bool> toggleWakeWord(bool enabled, {bool remember = true}) async {
     if (!NativeBridge.isAndroid) {
       wakeWordEnabled = false;
       wakeWordStatus = 'Android only';
       notifyListeners();
       return false;
     }
-    // A quick double tap used to start two recognizer sessions on one mic, which made the
-    // listener flip on and off by itself. Ignore taps while a start/stop is still in flight.
+    // Ignore taps while a start or stop is still in flight
     if (_wakeToggleBusy) return wakeWordEnabled;
+    if (remember) unawaited(_rememberWake(enabled));
     if (enabled == wakeWordEnabled) return true;
     _wakeToggleBusy = true;
+    _wakeWanted = enabled;
     try {
       if (!enabled) {
         wakeWordEnabled = false;
-        _wakeFollowupUntil = null;
-        _wakeProcessing = false;
+        _nextCommand = null;
+        _closeFollowup();
         wakeWordStatus = 'Off';
         notifyListeners();
         await NativeBridge.stopWakeWord();
+        await NativeBridge.pill('');
         return true;
       }
-      // One owner for the microphone: hands-free Jarvis mode and the wake word can't both listen.
       if (jarvisActive) await stopJarvisMode();
       wakeWordStatus = 'Starting…';
       notifyListeners();
-      final ok = await NativeBridge.startWakeWord(
-        _handleWakeWordTranscript,
-        onState: _onNativeWakeWordState,
-      );
-      wakeWordEnabled = ok;
-      wakeWordStatus = ok ? 'Listening for "Hey Jarvis"…' : 'Mic permission needed: allow it, then tap again';
+      final start = await NativeBridge.startWakeWord();
+      wakeWordEnabled = start == WakeStart.on;
+      wakeWordStatus = switch (start) {
+        WakeStart.on => _kWakeIdle,
+        WakeStart.needsMic => 'Allow the microphone to start',
+        WakeStart.unsupported => "This phone can't recognise speech on its own",
+      };
       notifyListeners();
-      return ok;
+      return wakeWordEnabled;
     } finally {
       _wakeToggleBusy = false;
     }
   }
 
-  void _onNativeWakeWordState(bool active, String reason) {
-    if (active || _disposed) return;
+  static const _kWakeIdle = 'Listening for “Hey Jarvis”';
+
+  Future<void> _rememberWake(bool enabled) async {
+    try {
+      await (await SharedPreferences.getInstance()).setBool(_kPrefWake, enabled);
+    } catch (_) {}
+  }
+
+  void _onWakeStopped(String reason) {
+    if (_disposed) return;
     wakeWordEnabled = false;
-    _wakeFollowupUntil = null;
-    _wakeProcessing = false;
+    _closeFollowup();
+    if (dictating) unawaited(stopDictation());
     wakeWordStatus = reason.isEmpty ? 'Off' : reason;
     notifyListeners();
   }
 
-  /// Native resumes listening only when told to, so every path must end in a resume or a stop.
-  Future<void> _resumeWakeWord() async {
-    if (!wakeWordEnabled || _disposed || jarvisActive) return;
-    wakeWordStatus = _wakeFollowupUntil != null ? 'Listening…' : 'Listening for "Hey Jarvis"…';
+  void _onAbilities(Map<String, bool> abilities) {
+    if (_disposed) return;
+    phoneAbilities = abilities;
     notifyListeners();
-    await NativeBridge.pauseWakeWord(false);
+    // The microphone was just allowed: carry on with the tap that asked for it
+    if (_wakeWanted && !wakeWordEnabled && abilities['mic'] == true) unawaited(toggleWakeWord(true));
   }
 
-  /// Returns the command addressed to Jarvis, '' for the wake phrase alone, or null for ambient speech.
-  String? _extractWakeCommand(String clean) {
-    if (clean.isEmpty) return null;
-    final wakeMatch = RegExp(
-      r'^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:jarvis|karl\s+duet|hey\s+karl)[,:.!?\s]*(.*)$',
-      caseSensitive: false,
-    ).firstMatch(clean);
-    if (wakeMatch != null) return (wakeMatch.group(1) ?? '').trim();
+  Future<void> openPhoneSetting(String which) => NativeBridge.openAbilitySettings(which);
+
+  bool get _followupOpen {
     final until = _wakeFollowupUntil;
-    _wakeFollowupUntil = null;
-    if (until != null && DateTime.now().isBefore(until)) return clean;
-    return null;
+    return until != null && DateTime.now().isBefore(until);
   }
 
-  Future<void> _handleWakeWordTranscript(String heard) async {
-    // Jarvis mode owns the mic, or we're already handling a phrase: native is paused, nothing to do.
-    if (!wakeWordEnabled || _wakeProcessing || jarvisActive || _disposed) return;
+  /// For a while, the next thing said counts as a command without "Hey Jarvis".
+  void _openFollowup(Duration window) {
+    _wakeFollowupUntil = DateTime.now().add(window);
+    _followupTimer?.cancel();
+    _followupTimer = Timer(window, () {
+      _wakeFollowupUntil = null;
+      _showWakeIdle();
+    });
+  }
 
-    final command = _extractWakeCommand(heard.trim());
-    if (command == null) {
-      await _resumeWakeWord(); // ambient speech that wasn't for Jarvis
-      return;
-    }
+  void _closeFollowup() {
+    _followupTimer?.cancel();
+    _wakeFollowupUntil = null;
+  }
 
-    _wakeProcessing = true;
-    await NativeBridge.pauseWakeWord(true); // acknowledge the hand-off: we own this turn
-    if (command.isEmpty) {
-      try {
-        wakeWordStatus = 'Listening…';
-        jarvisSubtitle = 'Listening…';
-        notifyListeners();
-        await NativeBridge.speakAndWait('Yes, listening.');
-        _wakeFollowupUntil = DateTime.now().add(wakeFollowupWindow);
-      } finally {
-        _wakeProcessing = false;
-        await _resumeWakeWord();
-      }
-      return;
-    }
-
-    wakeWordStatus = 'Heard: "$command"';
-    jarvisSubtitle = 'Heard: "$command"';
+  void _showWakeIdle() {
+    if (_disposed || !wakeWordEnabled || jarvisActive || dictating || _followupOpen) return;
+    wakeWordStatus = _kWakeIdle;
     notifyListeners();
+    unawaited(NativeBridge.pill(''));
+  }
 
+  void _onPartial(String text, bool inCall) {
+    if (_disposed || text.isEmpty) return;
+    if (isRecordingVoice) {
+      voicePartial = text;
+      notifyListeners();
+      return;
+    }
+    if (dictating) {
+      _watchDictation();
+      unawaited(NativeBridge.pill(text, listening: true));
+      return;
+    }
+    if (!wakeWordEnabled || jarvisActive || _wakeProcessing) return;
+    var shown = text;
+    if (_followupOpen) {
+      _openFollowup(wakeFollowupWindow); // still talking: don't let the window close on them
+    } else {
+      final call = jarvisWakePhrase.firstMatch(text);
+      if (call == null) return;
+      shown = call.group(1)!.trim();
+    }
+    wakeWordStatus = shown.isEmpty ? 'Listening' : shown;
+    notifyListeners();
+    unawaited(NativeBridge.pill(wakeWordStatus, listening: true));
+  }
+
+  /// The command in [heard] ('' for "Hey Jarvis" alone), or null for talk that isn't for Jarvis.
+  String? _commandIn(String heard, bool inCall) {
+    final named = jarvisWakePhrase.firstMatch(heard) ?? _wakeInside.firstMatch(heard);
+    if (named != null) {
+      final command = named.group(1)!.trim();
+      // Called by name with something new: the message that was waiting is no longer the subject
+      if (command.isNotEmpty && parseMessageReply(command).$1 == MessageReply.none) _messageToConfirm = null;
+      return command;
+    }
+    // On a call the one or two words are enough: "speaker", "mute", "end the call"
+    if (inCall && parseCallCommand(heard, named: false) != null) return heard;
+    if (!_followupOpen) return null;
+    final waiting = messageToConfirm;
+    if (waiting != null && !waiting.needsText && parseMessageReply(heard).$1 == MessageReply.none) {
+      return null; // somebody else talking while Jarvis waits for a yes or no
+    }
+    return heard;
+  }
+
+  Future<void> _onPhrase(String heard, bool inCall) async {
+    if (_disposed) return;
+    _inCall = inCall;
+    if (dictating) {
+      _typing = _typing.then((_) => _typePhrase(heard));
+      return _typing;
+    }
+    if (!wakeWordEnabled || jarvisActive) return;
+    final command = _commandIn(heard.trim(), inCall);
+    if (command == null) return _showWakeIdle();
+    if (_wakeProcessing) {
+      if (command.isNotEmpty) _nextCommand = command; // asked while busy: do it next
+      return;
+    }
+    await _obey(command);
+  }
+
+  Future<void> _obey(String command) async {
+    _wakeProcessing = true;
     try {
-      String reply;
-      final cmdLow = command.toLowerCase();
-      if (cmdLow.contains('stop listening') || cmdLow.contains('go to sleep')) {
-        await NativeBridge.speakAndWait('Standing down. Tap Hey Jarvis whenever you need me.');
+      if (command.isEmpty) {
+        wakeWordStatus = 'Listening';
+        notifyListeners();
+        _openFollowup(wakeFollowupWindow);
+        unawaited(NativeBridge.pill('Listening', listening: true));
+        await NativeBridge.cue();
+        return;
+      }
+      _closeFollowup();
+      wakeWordStatus = command;
+      notifyListeners();
+      unawaited(NativeBridge.pill(command));
+
+      final low = voiceCommandText(command);
+      if (_standDown.hasMatch(low)) {
+        await NativeBridge.speakAndWait('Okay, I stopped listening.');
         await toggleWakeWord(false);
         return;
-      } else if (cmdLow.startsWith('watch ')) {
-        final m = await createWatchMission(instruction: command);
-        reply = 'Watch mission active: ${m.title}.';
-      } else if (cmdLow.contains('mark all') && cmdLow.contains('read')) {
-        reply = await markInboxRead(scope: 'all_inbox');
-      } else {
-        reply = await sendChatMessage(command, speakReply: false) ?? _kBusyAnswer;
       }
+      if (messageToConfirm == null && jarvisExitCommand.hasMatch(low)) return;
+
+      final reply = await _spokenShortcut(command, emailReplies: false) ??
+          await sendChatMessage(command, speakReply: false, inCall: _inCall) ??
+          _kBusyAnswer;
+      if (dictating) return;
       wakeWordStatus = reply;
-      jarvisSubtitle = reply;
       notifyListeners();
-      await NativeBridge.speakAndWait(reply);
-      if (_pendingDeviceSuggestions.isNotEmpty) {
-        _wakeFollowupUntil = DateTime.now().add(const Duration(seconds: 25));
-      }
+      await _answerAloud(reply);
+      // Jarvis asked something back, so the answer shouldn't need "Hey Jarvis" again
+      if (awaitingVoiceReply || reply.endsWith('?')) _openFollowup(const Duration(seconds: 20));
     } catch (e) {
-      wakeWordStatus = 'Error: $e';
+      wakeWordStatus = 'That failed: $e';
       notifyListeners();
+      await _answerAloud("Sorry, that didn't work.");
     } finally {
       _wakeProcessing = false;
-      await _resumeWakeWord();
+      final next = _nextCommand;
+      _nextCommand = null;
+      if (next != null && wakeWordEnabled && !dictating && !_disposed) {
+        unawaited(_obey(next));
+      } else if (!(_pillTimer?.isActive ?? false)) {
+        _showWakeIdle();
+      }
+    }
+  }
+
+  Future<void> _answerAloud(String reply) async {
+    await NativeBridge.pill(reply, listening: awaitingVoiceReply);
+    if (!_inCall && reply != 'Done.') return NativeBridge.speakAndWait(reply);
+    // The other person would hear it, so on a call Jarvis answers on screen
+    await NativeBridge.cue();
+    _pillTimer?.cancel();
+    _pillTimer = Timer(Duration(milliseconds: reply.length < 30 ? 1600 : 5000), _showWakeIdle);
+  }
+
+  // --- Dictation: speech typed into whatever app is open ---
+
+  Future<String> startDictation({String? app}) async {
+    if (dictating) return 'Already typing what you say.';
+    phoneAbilities = await NativeBridge.abilities();
+    if (phoneAbilities['hands'] != true) return _kNeedsHands;
+    final wakeWasOn = wakeWordEnabled;
+    if (!wakeWasOn && !await toggleWakeWord(true, remember: false)) return wakeWordStatus;
+    if (app != null) {
+      final opened = await _runPhoneAction({'type': 'new_note', 'app': app});
+      if (opened['ok'] != true) {
+        if (!wakeWasOn) await toggleWakeWord(false, remember: false);
+        return _wordsFor(opened);
+      }
+    }
+    _closeFollowup();
+    _stopWakeAfterDictation = !wakeWasOn;
+    _dictation = DictationSession();
+    _heldWords = '';
+    dictating = true;
+    wakeWordStatus = 'Typing what you say';
+    notifyListeners();
+    _watchDictation();
+    await NativeBridge.setDictating(true);
+    unawaited(NativeBridge.pill('Start talking. Say "stop typing" to finish', listening: true));
+    await NativeBridge.cue();
+    return 'Typing what you say. Say "stop typing" to finish.';
+  }
+
+  /// Left on by accident, dictation would type a whole conversation: stop after two quiet minutes.
+  void _watchDictation() {
+    _dictationTimer?.cancel();
+    _dictationTimer = Timer(const Duration(minutes: 2), () => unawaited(stopDictation()));
+  }
+
+  Future<void> stopDictation() async {
+    if (!dictating) return;
+    dictating = false;
+    _dictationTimer?.cancel();
+    final words = _dictation.wordCount;
+    if (_heldWords.trim().isNotEmpty) {
+      // Never lose what was said just because no text box was open
+      chatTurns.add(ChatTurn(
+        role: 'assistant',
+        text: "I couldn't find a text box, so here is what you said:\n\n${_heldWords.trim()}",
+        providerTag: 'on your phone',
+        onPhone: true,
+      ));
+      _heldWords = '';
+    }
+    notifyListeners();
+    await NativeBridge.setDictating(false);
+    unawaited(NativeBridge.pill('Typed $words ${words == 1 ? 'word' : 'words'}'));
+    _pillTimer?.cancel();
+    _pillTimer = Timer(const Duration(milliseconds: 1600), () => unawaited(NativeBridge.pill('')));
+    await NativeBridge.cue();
+    if (_stopWakeAfterDictation) {
+      await toggleWakeWord(false, remember: false);
+    } else {
+      wakeWordStatus = _kWakeIdle;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _typePhrase(String phrase) async {
+    if (!dictating) return;
+    _watchDictation();
+    final command = jarvisWakePhrase.firstMatch(phrase)?.group(1)?.trim() ?? '';
+    final steps = _dictation.handle(phrase);
+    // "Hey Jarvis, …" ends the typing and does what was asked
+    if (command.isNotEmpty && steps.whereType<StopStep>().isEmpty) {
+      await stopDictation();
+      if (wakeWordEnabled) await _obey(command);
+      return;
+    }
+    for (final step in steps) {
+      switch (step) {
+        case TypeStep(:final text):
+          await _typeOrHold(text);
+        case InsertHeldStep():
+          await _typeOrHold('');
+        case EraseStep(:final count):
+          if (_heldWords.isEmpty) {
+            await NativeBridge.eraseBack(count);
+          } else {
+            _heldWords = _heldWords.substring(0, (_heldWords.length - count).clamp(0, _heldWords.length));
+          }
+        case StopStep():
+          await stopDictation();
+      }
+    }
+  }
+
+  Future<void> _typeOrHold(String text) async {
+    final all = _heldWords + text;
+    if (all.isEmpty) return;
+    switch (await NativeBridge.typeText(all)) {
+      case TypeResult.done:
+        _heldWords = '';
+      case TypeResult.noField:
+        _heldWords = all;
+        unawaited(NativeBridge.pill('Tap where this should go, then say "type it"', listening: true));
+      case TypeResult.password:
+        chatTurns.add(ChatTurn(role: 'assistant', text: "I don't type into password boxes.", onPhone: true));
+        await stopDictation();
+      case TypeResult.noHands:
+        _heldWords = all;
+        await stopDictation();
+    }
+  }
+
+  /// Teaches the phone's recognizer the names in your mail, at most once an hour.
+  Future<void> _loadVocabulary() async {
+    final last = _vocabularyLoadedAt;
+    if (!NativeBridge.isAndroid || (last != null && DateTime.now().difference(last).inMinutes < 60)) return;
+    _vocabularyLoadedAt = DateTime.now();
+    try {
+      await NativeBridge.setVocabulary(await api.getVoiceVocabulary());
+    } catch (_) {
+      _vocabularyLoadedAt = null; // server not reachable yet: try again on the next refresh
     }
   }
 
@@ -1610,6 +2041,9 @@ class AppController extends ChangeNotifier {
     _disconnectWebSocket();
     _countdownTimer?.cancel();
     _periodicRefreshTimer?.cancel();
+    _followupTimer?.cancel();
+    _pillTimer?.cancel();
+    _dictationTimer?.cancel();
     super.dispose();
   }
 }

@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     llm_provider_order: str = "groq,cerebras,gemini,mistral,sambanova,nvidia,github,openrouter,cloudflare,anthropic,ollama"
     llm_privacy_mode: Literal["strict", "balanced", "loose"] = "strict"
     llm_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    # Chat and voice try these first (name fragments, best first); background triage ignores it
+    llm_chat_prefer: str = "gpt-oss-120b"
 
     groq_api_key: str = ""
     groq_models: str = "openai/gpt-oss-20b,openai/gpt-oss-120b,qwen/qwen3.8-27b"

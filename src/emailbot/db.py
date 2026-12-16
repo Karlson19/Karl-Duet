@@ -859,6 +859,37 @@ class Database:
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
+    async def search_processed(
+        self,
+        *,
+        patterns: list[str] | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        categories: tuple[str, ...] = (),
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Processed emails matching any LIKE pattern (subject, sender or summary) in a time range, newest first."""
+        where: list[str] = []
+        params: list[Any] = []
+        for moment, op in ((start, ">="), (end, "<")):
+            if moment is not None:
+                where.append(f"processed_at {op} ?")
+                params.append(moment.astimezone(timezone.utc).isoformat(timespec="seconds"))
+        if categories:
+            where.append(f"category IN ({','.join('?' * len(categories))})")
+            params += categories
+        if patterns:
+            one = "(subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')"
+            where.append("(" + " OR ".join([one] * len(patterns)) + ")")
+            params += [p for pat in patterns for p in (pat, pat, pat)]
+        sql = (
+            "SELECT * FROM processed_messages"
+            + (f" WHERE {' AND '.join(where)}" if where else "")
+            + " ORDER BY processed_at DESC LIMIT ?"
+        )
+        async with self.conn.execute(sql, (*params, limit)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
     # --- Follow-up tracker (Awaiting Your Update after VIP Auto-Ack) ---
 
     def _row_to_followup(self, row: aiosqlite.Row) -> FollowUpItem:

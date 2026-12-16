@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -167,3 +167,37 @@ async def test_personal_ical_api_connect_agenda_and_disconnect(tmp_path: Path, m
         assert pc2["status"] == "not_connected"
 
     await db.close()
+
+
+def _starts(body: str, days: int = 7) -> list[datetime]:
+    tz = ZoneInfo("Africa/Accra")
+    start = datetime(2026, 12, 14, tzinfo=tz)
+    ics = "BEGIN:VCALENDAR\n" + body + "\nEND:VCALENDAR"
+    return [e.start for e in parse_ical_events(ics, start, start + timedelta(days=days), tz)]
+
+
+def test_cancelled_evening_meeting_abroad_does_not_hide_the_next_day() -> None:
+    # 8 pm in New York is 1 am in Accra: only the cancelled one may go, not its neighbour
+    starts = _starts(
+        "BEGIN:VEVENT\nUID:a\nDTSTART;TZID=America/New_York:20261213T200000\n"
+        "DTEND;TZID=America/New_York:20261213T210000\nRRULE:FREQ=DAILY;COUNT=5\n"
+        "EXDATE;TZID=America/New_York:20261215T200000\nSUMMARY:x\nEND:VEVENT"
+    )
+    assert len(starts) == 4
+
+
+def test_last_weekday_of_the_month_is_one_day() -> None:
+    starts = _starts(
+        "BEGIN:VEVENT\nUID:b\nDTSTART:20261130T090000Z\nDTEND:20261130T100000Z\n"
+        "RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\nSUMMARY:x\nEND:VEVENT",
+        days=20,
+    )
+    assert [s.day for s in starts] == [31]
+
+
+def test_one_broken_event_does_not_blank_the_calendar() -> None:
+    starts = _starts(
+        "BEGIN:VEVENT\nUID:c\nDTSTART:garbage\nRRULE:FREQ=DAILY\nSUMMARY:bad\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:d\nDTSTART:20261215T110000Z\nDTEND:20261215T120000Z\nSUMMARY:good\nEND:VEVENT"
+    )
+    assert len(starts) == 1
