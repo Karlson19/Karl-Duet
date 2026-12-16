@@ -163,7 +163,7 @@ def _transcribe_local_sync(audio_bytes: bytes, model_size: str) -> str:
         },
         initial_prompt=(
             "Karl Duet, Jarvis, Ghana, Accra, NALO Solutions, GTBank, Ecobank, CalBank, "
-            "Fidelity, FirstBankGH, Kannel, SMSC, deadend1, Gekpenya, NaloPay, Exness, Bash, Eric."
+            "Fidelity, FirstBankGH, Kannel, SMSC, deadend1, Gekpenya, NaloPay."
         ),
     )
     raw_parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]

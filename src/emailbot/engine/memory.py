@@ -47,7 +47,7 @@ def classify_memory(content: str, *, explicit_category: str = "") -> tuple[str, 
     for kw in (
         "Eric", "Bash", "Courage", "GTBank", "FirstBankGH", "Ecobank", "Fidelity",
         "CalBank", "Prudential", "NaloPay", "Kannel", "SMSC", "deadend1", "deadend2",
-        "Gekpenya-s13", "bulksms-01", "testbed", "MTN", "Telecel", "Exness",
+        "Gekpenya-s13", "bulksms-01", "testbed", "MTN", "Telecel",
     ):
         if kw.lower() in low:
             return cat, kw

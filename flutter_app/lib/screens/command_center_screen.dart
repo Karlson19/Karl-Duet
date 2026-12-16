@@ -366,7 +366,7 @@ class CommandCenterScreen extends StatelessWidget {
               maxLines: 3,
               decoration: const InputDecoration(
                 labelText: 'Task or Reminder',
-                hintText: 'e.g. Remind me at 6 PM to check Exness bot logs',
+                hintText: 'e.g. Remind me at 6 PM to check server logs',
               ),
             ),
           ],
@@ -1073,7 +1073,7 @@ class _PersonalTasksCard extends StatelessWidget {
           const SizedBox(height: 6),
           if (tasks.isEmpty)
             Text(
-              'Tap Remind or tell Jarvis / Telegram "Remind me at 6 PM to check Exness logs" — pings you right on time.',
+              'Tap Remind or tell Jarvis / Telegram "Remind me at 6 PM to check server logs" — pings you right on time.',
               style: theme.textTheme.bodySmall?.copyWith(color: OpsColors.fyi),
             )
           else
