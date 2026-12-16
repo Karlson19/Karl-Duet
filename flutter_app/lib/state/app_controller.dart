@@ -543,8 +543,10 @@ class AppController extends ChangeNotifier {
         final ok = execRes['ok'] == true;
         final statusMsg = (execRes['message'] ?? '').toString().trim();
         final spokenOverride = (execRes['spoken'] ?? '').toString().trim();
+        final suggestions = _parseDeviceSuggestions(execRes['suggestions']);
         turn.actionExecuted = ok;
         turn.deviceActionStatus = statusMsg;
+        turn.deviceSuggestions = suggestions;
         if (execRes['override_answer'] == true && statusMsg.isNotEmpty) {
           effectiveAnswer = statusMsg;
           turn = ChatTurn(
@@ -557,6 +559,7 @@ class AppController extends ChangeNotifier {
             providerTag: turn.providerTag,
             actionExecuted: ok,
             deviceActionStatus: statusMsg,
+            deviceSuggestions: suggestions,
           );
           chatTurns[chatTurns.length - 1] = turn;
         } else if (spokenOverride.isNotEmpty) {
@@ -593,12 +596,34 @@ class AppController extends ChangeNotifier {
     return externalTypes.contains((action['type'] ?? '').toString());
   }
 
-  Future<String> executeDeviceActionForTurn(ChatTurn turn) async {
-    final action = turn.deviceAction;
+  static List<Map<String, dynamic>> _parseDeviceSuggestions(dynamic raw) {
+    if (raw is! List) return const [];
+    final out = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is Map) {
+        final mapped = item.map((k, v) => MapEntry(k.toString(), v));
+        final act = mapped['action'];
+        if (act is Map) {
+          mapped['action'] = act.map((k, v) => MapEntry(k.toString(), v));
+        }
+        out.add(mapped);
+      }
+    }
+    return out;
+  }
+
+  Future<String> executeDeviceActionForTurn(ChatTurn turn, {Map<String, dynamic>? overrideAction}) async {
+    final action = overrideAction ?? turn.deviceAction;
     if (action == null || action.isEmpty) return 'No device action attached.';
     final execRes = await NativeBridge.executeDeviceAction(action);
     turn.actionExecuted = execRes['ok'] == true;
     turn.deviceActionStatus = (execRes['message'] ?? '').toString();
+    final nextSug = _parseDeviceSuggestions(execRes['suggestions']);
+    if (nextSug.isNotEmpty) {
+      turn.deviceSuggestions = nextSug;
+    } else if (turn.actionExecuted) {
+      turn.deviceSuggestions = const [];
+    }
     notifyListeners();
     return turn.deviceActionStatus.isNotEmpty
         ? turn.deviceActionStatus

@@ -223,4 +223,82 @@ void main() {
     expect(reruns, hasLength(2));
     debugDefaultTargetPlatformOverride = null;
   });
+
+  testWidgets('DuetScreen renders 1-tap emoji contact suggestion pills at 360dp and dials on tap',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final c = makeController();
+    final called = <Map<String, dynamic>>[];
+    NativeBridge.debugDeviceActionHandler = (action) async {
+      called.add(action);
+      if ((action['number'] ?? '').toString().isEmpty) {
+        return {
+          'ok': false,
+          'override_answer': true,
+          'message': 'Closest contacts for mummy: Mummy ❤️, Mommy Home. Tap one below to call.',
+          'suggestions': [
+            {
+              'name': 'Mummy ❤️',
+              'number': '+233551234567',
+              'action': {
+                'type': 'call_dial',
+                'number': '+233551234567',
+                'contact': 'Mummy ❤️',
+                'direct': true,
+                'speaker': false,
+              },
+            },
+            {
+              'name': 'Mommy Home',
+              'number': '+233241112222',
+              'action': {
+                'type': 'call_dial',
+                'number': '+233241112222',
+                'contact': 'Mommy Home',
+                'direct': true,
+                'speaker': false,
+              },
+            },
+          ],
+        };
+      }
+      return {'ok': true, 'message': 'Calling ${action['contact']} (${action['number']}).'};
+    };
+
+    nextChatResponse = {
+      'answer': 'Placing a call to mummy.',
+      'suggested_action': 'none',
+      'suggested_action_label': 'Call mummy',
+      'highlights': ['Call mummy'],
+      'device_action': {'type': 'call_dial', 'contact': 'mummy', 'number': '', 'direct': true},
+      'provider': 'jarvis_device',
+      'latency_ms': 1,
+    };
+
+    await tester.runAsync(() async {
+      await c.sendChatMessage('Call my mummy');
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: OpsTheme.dark(),
+        home: Scaffold(body: DuetScreen(controller: c)),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.text('Mummy ❤️'), findsOneWidget);
+    expect(find.text('Mommy Home'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('Mummy ❤️'));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(called.last['number'], '+233551234567');
+    expect(c.chatTurns.last.actionExecuted, isTrue);
+    debugDefaultTargetPlatformOverride = null;
+  });
 }

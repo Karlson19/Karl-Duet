@@ -12,7 +12,7 @@ Built for high-volume operations inboxes, running **100% on free LLM tiers** and
 [![FastAPI](https://img.shields.io/badge/FastAPI-REST%20%2B%20WebSockets-009688?logo=fastapi&logoColor=white)](src/emailbot/api.py)
 [![Whisper Local STT](https://img.shields.io/badge/STT-faster--whisper%20%2B%20Silero%20VAD-E07352)](src/emailbot/llm/voice.py)
 [![Docker](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/Tests-180%20Passing-22C55E)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-181%20Passing-22C55E)](#running-tests)
 
 [Why Karl Duet](#why-karl-duet) · [Architecture](#architecture) · [Features](#features) · [Free LLM Pool](#10-provider-free-llm-failover-pool) · [5-Min Setup](#5-minute-quick-start) · [Mobile & Desktop App](#flutter-app-android--linux--web) · [Commands](#commands--api-reference)
 

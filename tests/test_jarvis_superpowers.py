@@ -206,6 +206,11 @@ class TestDeviceActionDetection:
         assert r_boss["device_action"]["contact"] == "boss"
         assert r_boss["device_action"]["direct"] is True
 
+        r_mummy = detect_device_action("Call my mummy")
+        assert r_mummy is not None
+        assert r_mummy["device_action"]["contact"] == "mummy"
+        assert r_mummy["device_action"]["direct"] is True
+
         # Negative guards: never hijack non-call phrases or work/NOC requests
         assert detect_device_action("Call off the meeting") is None
         assert detect_device_action("Call the API endpoint") is None

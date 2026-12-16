@@ -360,12 +360,14 @@ def detect_device_action(text: str, *, food_app_hint: str = "auto") -> dict[str,
             "me", "it", "that", "this", "them", "out", "off", "back", "for", "in",
             "a", "an", "the", "my", "your", "our", "someone", "somebody",
         }
-        # Allow "my boss", "my mom", "my dad", "my wife", "my brother", "my sister", "my manager"
+        # Allow "my boss", "my mummy", "my mom", "my dad", "my wife", "my brother", etc.
         stripped_my = re.sub(r"^my\s+", "", call_target, flags=re.IGNORECASE).strip()
         is_relationship = target_low.startswith("my ") and len(stripped_my.split()) <= 2 and stripped_my.lower() in {
-            "boss", "manager", "lead", "mom", "mum", "mother", "dad", "father",
-            "wife", "husband", "bro", "brother", "sis", "sister", "girlfriend",
-            "boyfriend", "partner", "babe", "baby", "home", "office", "doctor", "pastor",
+            "boss", "manager", "lead", "mom", "mum", "mummy", "mommy", "mama", "mother",
+            "dad", "daddy", "papa", "father", "wife", "wifey", "husband", "hubby",
+            "bro", "brother", "sis", "sister", "girlfriend", "boyfriend", "partner",
+            "babe", "baby", "aunty", "auntie", "uncle", "cousin", "grandma", "grandpa",
+            "home", "office", "doctor", "pastor",
         }
         blocked_nouns = re.compile(
             r"\b(?:email|mail|inbox|alert|alerts|server|report|draft|brief|briefing|"

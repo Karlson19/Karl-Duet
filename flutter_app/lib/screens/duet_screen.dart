@@ -73,9 +73,12 @@ class _DuetScreenState extends State<DuetScreen> {
     }
   }
 
-  Future<void> _runDeviceAction(ChatTurn turn) async {
+  Future<void> _runDeviceAction(ChatTurn turn, {Map<String, dynamic>? overrideAction}) async {
     HapticFeedback.mediumImpact();
-    final msg = await widget.controller.executeDeviceActionForTurn(turn);
+    final msg = await widget.controller.executeDeviceActionForTurn(
+      turn,
+      overrideAction: overrideAction,
+    );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     }
@@ -312,6 +315,7 @@ class _DuetScreenState extends State<DuetScreen> {
                               turn: t,
                               onRunAction: () => _runSuggestedAction(t),
                               onRunDeviceAction: () => _runDeviceAction(t),
+                              onPickDeviceSuggestion: (act) => _runDeviceAction(t, overrideAction: act),
                               onSpeak: () => c.speakText(t.text),
                             ),
                     );
@@ -458,12 +462,14 @@ class _EditorialAssistantReply extends StatelessWidget {
   final ChatTurn turn;
   final VoidCallback onRunAction;
   final VoidCallback onRunDeviceAction;
+  final void Function(Map<String, dynamic> action) onPickDeviceSuggestion;
   final VoidCallback onSpeak;
 
   const _EditorialAssistantReply({
     required this.turn,
     required this.onRunAction,
     required this.onRunDeviceAction,
+    required this.onPickDeviceSuggestion,
     required this.onSpeak,
   });
 
@@ -529,6 +535,37 @@ class _EditorialAssistantReply extends StatelessWidget {
                       ],
                     ),
                   ),
+              ],
+              if (turn.deviceSuggestions.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final s in turn.deviceSuggestions)
+                      if (s['action'] is Map<String, dynamic>)
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                          ),
+                          onPressed: () =>
+                              onPickDeviceSuggestion(s['action'] as Map<String, dynamic>),
+                          icon: Icon(
+                            ((s['action'] as Map<String, dynamic>)['type'] == 'whatsapp_draft')
+                                ? Icons.chat_bubble_outline_rounded
+                                : Icons.call_rounded,
+                            size: 15,
+                            color: OpsColors.accent,
+                          ),
+                          label: Text(
+                            (s['name'] ?? s['number'] ?? 'Contact').toString(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                  ],
+                ),
               ],
               if (turn.deviceAction != null) ...[
                 const SizedBox(height: 10),

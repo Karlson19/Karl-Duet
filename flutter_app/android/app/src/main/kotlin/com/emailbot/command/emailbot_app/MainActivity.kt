@@ -36,6 +36,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -721,11 +722,109 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         return mapOf("ok" to true, "message" to if (turnOn) "Flashlight ON." else "Flashlight OFF.")
     }
 
-    private data class ContactMatch(val name: String, val number: String, val score: Int)
+    private data class ContactMatch(
+        val name: String,
+        val number: String,
+        val score: Int,
+        val isFuzzyOnly: Boolean = false
+    )
+
+    /**
+     * Normalize contact names so emojis ("Mummy ❤️👑", "❤️Mummy"), stylized Unicode fonts
+     * ("𝐌𝐮𝐦𝐦𝐲", "𝓜𝓾𝓶𝓶𝔂"), accents, and punctuation become clean searchable ASCII words.
+     */
+    private fun normalizeContactText(raw: String): String {
+        val compat = Normalizer.normalize(raw, Normalizer.Form.NFKD)
+        val noDiacritics = compat.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        val alnum = noDiacritics.replace(Regex("[^\\p{L}\\p{Nd}]+"), " ")
+        return alnum.trim().lowercase(Locale.US).replace(Regex("\\s+"), " ")
+    }
+
+    private fun expandContactQueryVariants(queries: List<String>): List<Pair<String, Int>> {
+        val synonyms = mapOf(
+            "mummy" to listOf("mommy", "mom", "mum", "mama", "mother", "ma"),
+            "mommy" to listOf("mummy", "mom", "mum", "mama", "mother"),
+            "mom" to listOf("mummy", "mommy", "mum", "mama", "mother"),
+            "mum" to listOf("mummy", "mommy", "mom", "mama", "mother"),
+            "mama" to listOf("mummy", "mommy", "mom", "mum", "mother"),
+            "mother" to listOf("mummy", "mommy", "mom", "mum", "mama"),
+            "daddy" to listOf("dad", "papa", "father", "pa"),
+            "dad" to listOf("daddy", "papa", "father"),
+            "papa" to listOf("daddy", "dad", "father"),
+            "father" to listOf("daddy", "dad", "papa"),
+            "bro" to listOf("brother"),
+            "sis" to listOf("sister"),
+            "wifey" to listOf("wife"),
+            "hubby" to listOf("husband"),
+            "auntie" to listOf("aunty", "aunt"),
+            "aunty" to listOf("auntie", "aunt"),
+        )
+        val out = linkedMapOf<String, Int>()
+        for (raw in queries) {
+            val clean = normalizeContactText(raw)
+            if (clean.isEmpty()) continue
+            out[clean] = maxOf(out[clean] ?: -100, 0) // primary query: 0 penalty
+            synonyms[clean]?.forEach { syn ->
+                out[syn] = maxOf(out[syn] ?: -100, -8) // synonym: slight tie-breaker penalty
+            }
+        }
+        return out.entries.map { it.key to it.value }
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    private fun buildContactSuggestionsPayload(
+        matches: List<ContactMatch>,
+        actionType: String,
+        direct: Boolean = true,
+        speaker: Boolean = false,
+        whatsappText: String = ""
+    ): List<Map<String, Any>> {
+        return matches.take(4).map { m ->
+            val act: Map<String, Any> = if (actionType == "whatsapp_draft") {
+                mapOf(
+                    "type" to "whatsapp_draft",
+                    "phone" to m.number,
+                    "contact" to m.name,
+                    "text" to whatsappText
+                )
+            } else {
+                mapOf(
+                    "type" to "call_dial",
+                    "number" to m.number,
+                    "contact" to m.name,
+                    "direct" to direct,
+                    "speaker" to speaker
+                )
+            }
+            mapOf(
+                "name" to m.name,
+                "number" to m.number,
+                "action" to act
+            )
+        }
+    }
 
     private fun lookupPhoneContacts(queries: List<String>): List<ContactMatch> {
-        val cleanQueries = queries.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
-        if (cleanQueries.isEmpty()) return emptyList()
+        val variants = expandContactQueryVariants(queries)
+        if (variants.isEmpty()) return emptyList()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -759,30 +858,64 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     val cleanNum = rawNum.replace(Regex("[^\\d+]"), "")
                     if (cleanNum.replace("+", "").length < 3) continue
 
-                    val nameLow = displayName.lowercase(Locale.US)
-                    val nameWords = nameLow.split(Regex("[\\s._-]+")).filter { it.isNotEmpty() }
+                    // Strip emojis, symbols, fancy Unicode fonts, and punctuation before matching!
+                    val nameNorm = normalizeContactText(displayName)
+                    if (nameNorm.isEmpty()) continue
+                    val nameWords = nameNorm.split(" ").filter { it.isNotEmpty() }
+
                     var bestScore = 0
-                    for (q in cleanQueries) {
-                        val qWords = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                        val s = when {
-                            nameLow == q -> 100
-                            nameLow.startsWith("$q ") || nameLow.startsWith(q) -> 88
-                            qWords.size == 1 && nameWords.any { it == qWords[0] } -> 82
-                            qWords.all { qw -> nameWords.any { it.startsWith(qw) } } -> 76
-                            nameLow.contains(q) -> 60
-                            else -> 0
+                    var bestFuzzyOnly = true
+                    for ((q, bonus) in variants) {
+                        val qWords = q.split(" ").filter { it.isNotEmpty() }
+                        var s = 0
+                        var fuzzy = false
+                        when {
+                            nameNorm == q -> s = 100
+                            qWords.size == 1 && nameWords.any { it == qWords[0] } -> s = 92
+                            nameNorm.startsWith("$q ") || nameNorm.startsWith(q) -> s = 88
+                            qWords.all { qw -> nameWords.any { it.startsWith(qw) } } -> s = 80
+                            nameNorm.contains(q) -> s = 72
+                            else -> {
+                                // Fuzzy edit-distance matching (handles typos like "Mummyy", "Mommy", "Kwami"->"Kwame")
+                                fuzzy = true
+                                val minDist = nameWords.minOfOrNull { w ->
+                                    if (q.length >= 3 && w.length >= 3) {
+                                        levenshteinDistance(q, w)
+                                    } else {
+                                        99
+                                    }
+                                } ?: 99
+                                val fullDist = if (q.length >= 3 && nameNorm.length <= q.length + 4) {
+                                    levenshteinDistance(q, nameNorm)
+                                } else {
+                                    99
+                                }
+                                val d = minOf(minDist, fullDist)
+                                val maxAllowed = if (q.length >= 5) 2 else 1
+                                if (d <= maxAllowed) {
+                                    s = if (d == 1) 56 else 44
+                                } else if (q.length >= 4 && nameWords.any { it.startsWith(q.substring(0, 3)) }) {
+                                    s = 36
+                                }
+                            }
                         }
-                        if (s > bestScore) bestScore = s
+                        if (s > 0) {
+                            val adjusted = (s + bonus).coerceAtLeast(1)
+                            if (adjusted > bestScore) {
+                                bestScore = adjusted
+                                bestFuzzyOnly = fuzzy
+                            }
+                        }
                     }
                     if (bestScore <= 0) continue
 
                     val isPrimary = priIdx >= 0 && cursor.getInt(priIdx) != 0
                     val isMobile = typeIdx >= 0 && cursor.getInt(typeIdx) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
-                    val totalScore = bestScore + (if (isPrimary) 5 else 0) + (if (isMobile) 2 else 0)
-                    val key = nameLow
+                    val totalScore = bestScore + (if (isPrimary) 4 else 0) + (if (isMobile) 2 else 0)
+                    val key = "$nameNorm|$cleanNum"
                     val existing = bestByContact[key]
                     if (existing == null || totalScore > existing.score) {
-                        bestByContact[key] = ContactMatch(displayName, cleanNum, totalScore)
+                        bestByContact[key] = ContactMatch(displayName, cleanNum, totalScore, bestFuzzyOnly)
                     }
                 }
             }
@@ -790,12 +923,26 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             return emptyList()
         }
 
-        val sorted = bestByContact.values.sortedByDescending { it.score }
-        if (sorted.size <= 1) return sorted
-        // If top match is strictly stronger than runner-up (e.g. exact match vs partial), pick it unambiguously
-        if (sorted[0].score - sorted[1].score >= 10) {
-            return listOf(sorted[0])
+        // Deduplicate by normalized contact name (keep best number per person)
+        val deduped = linkedMapOf<String, ContactMatch>()
+        for (m in bestByContact.values.sortedByDescending { it.score }) {
+            val personKey = normalizeContactText(m.name)
+            if (!deduped.containsKey(personKey)) {
+                deduped[personKey] = m
+            }
         }
+        val sorted = deduped.values.sortedByDescending { it.score }
+        if (sorted.isEmpty()) return emptyList()
+        // If we have strong non-fuzzy matches, ignore weak fuzzy-only noise
+        val strong = sorted.filter { !it.isFuzzyOnly }
+        if (strong.isNotEmpty()) {
+            if (strong.size == 1) return strong
+            if (strong[0].score - strong[1].score >= 8) {
+                return listOf(strong[0])
+            }
+            return strong.take(4)
+        }
+        // Only fuzzy suggestions found -> return top suggestions for user confirmation (never misdial!)
         return sorted.take(4)
     }
 
@@ -844,15 +991,20 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                 }
             } else {
                 val matches = lookupPhoneContacts(extractContactAliases(action, contact))
-                if (matches.size == 1) {
+                if (matches.size == 1 && !matches[0].isFuzzyOnly) {
                     resolvedName = matches[0].name
                     phone = matches[0].number
-                } else if (matches.size > 1) {
+                } else if (matches.isNotEmpty()) {
                     val names = matches.joinToString(", ") { it.name }
                     return mapOf(
                         "ok" to false,
                         "override_answer" to true,
-                        "message" to "I found multiple contacts for $contact: $names. Say the full name to message."
+                        "suggestions" to buildContactSuggestionsPayload(
+                            matches,
+                            actionType = "whatsapp_draft",
+                            whatsappText = text
+                        ),
+                        "message" to "Closest contacts for $contact: $names. Tap one below to open WhatsApp."
                     )
                 } else if (fallbackNum.isNotEmpty()) {
                     phone = fallbackNum
@@ -1000,7 +1152,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
         val matches = lookupPhoneContacts(extractContactAliases(action, contact))
         return when {
-            matches.size == 1 -> placePhoneCall(
+            matches.size == 1 && !matches[0].isFuzzyOnly -> placePhoneCall(
                 matches[0].number,
                 matches[0].name,
                 direct,
@@ -1008,12 +1160,18 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                 allowPermissionPrompt,
                 action
             )
-            matches.size > 1 -> {
+            matches.isNotEmpty() -> {
                 val names = matches.joinToString(", ") { it.name }
                 mapOf(
                     "ok" to false,
                     "override_answer" to true,
-                    "message" to "I found ${matches.size} contacts matching $contact: $names. Say the full name to place the call."
+                    "suggestions" to buildContactSuggestionsPayload(
+                        matches,
+                        actionType = "call_dial",
+                        direct = direct,
+                        speaker = speaker
+                    ),
+                    "message" to "Closest contacts for $contact: $names. Tap one below or say the full name to call."
                 )
             }
             fallbackNum.isNotEmpty() -> placePhoneCall(
