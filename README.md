@@ -12,13 +12,11 @@ Built for high-volume operations inboxes, running **100% on free LLM tiers** and
 [![FastAPI](https://img.shields.io/badge/FastAPI-REST%20%2B%20WebSockets-009688?logo=fastapi&logoColor=white)](src/emailbot/api.py)
 [![Whisper Local STT](https://img.shields.io/badge/STT-faster--whisper%20%2B%20Silero%20VAD-E07352)](src/emailbot/llm/voice.py)
 [![Docker](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/Tests-183%20Passing-22C55E)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-631%20Passing-22C55E)](#running-tests)
 
 [Why Karl Duet](#why-karl-duet) · [Architecture](#architecture) · [Features](#features) · [Free LLM Pool](#10-provider-free-llm-failover-pool) · [5-Min Setup](#5-minute-quick-start) · [Mobile & Desktop App](#flutter-app-android--linux--web) · [Commands](#commands--api-reference)
 
 </div>
-
----
 
 ## Why Karl Duet?
 
@@ -70,6 +68,7 @@ graph TD
 | Area | What's Included |
 | :--- | :--- |
 | **NOC & War-Room Intelligence** | • **3-Tier Local Classifier** (`1 NOC Act now`, `2 NOC Watch`, `3 NOC FYI`) using **0 tokens**<br>• **Per-Message Human-in-Thread Detection:** never mutes a whole thread when a human `@mentions` you inside an automated report<br>• **Root-Cause Blast-Radius Correlator** + **1-Tap RCA Post-Mortem** (WhatsApp & Email ready)<br>• **Predictive Slow-Bleed & Velocity Spike Radar** + **Autonomous Plain-English Watch Missions**<br>• **WhatsApp-Clean Report Formatter** & **1-Tap Branded PNG Share Cards** for messy HTML tables<br>• **Live HTTP Endpoint Monitor** & **Maintenance Shield / Ops Deadlines** |
+| **Mail Desk** | • **Whole Conversations:** mail a colleague already answered gets no draft, a client left waiting is noticed, and what you wait for is listed apart<br>• **Reads Every Attachment** before answering: PDF (scans too), Word, Excel, PowerPoint, CSV, images, forwarded mails and zip files<br>• **Honest Drafts:** a draft says what only you can know instead of guessing it; nothing but the timed VIP acknowledgement leaves without your yes |
 | **Boss Protection & Speed** | • **Personal Writing DNA** learned locally from your Sent folder (`scripts/learn_style.py`)<br>• **Human-Delay VIP Auto-Ack** (90-240s countdown, atomic race-free claim, auto-cancels if you reply manually)<br>• **Attachment & Screenshot Vision Brain:** reads `CSV`, `XLSX`, `DOCX`, `PDF`, `TXT/LOG`, and error screenshots automatically before drafting<br>• **"What Do I Do Next?" AI Troubleshooting Playbook** with interactive checklist & findings reply writer<br>• **Boss SLA & Silence Radar** + **Follow-Up Nudges** + **1-Tap Interim Update**<br>• **One-Thumb Speed Triage Swipe Deck** & **1-Tap End-of-Day Wrap-Up** |
 | **Voice Jarvis & Personal OS** | • **Siri-Style Full-Screen Voice Overlay** (`JarvisOrb` with tap-to-talk, press-and-hold, live mic meter, tap-to-interrupt, swipe-down dismiss)<br>• **Always-Active `"Hey Jarvis"` Wake Word** (Android `SpeechRecognizer`, single mic-owner state machine, background pause, echo prevention)<br>• **Native Android Device Hands:** Book rides on Bolt, Uber, and Yango, place direct Dual-SIM phone calls by contact name, carrier (`on MTN`, `on Telecel`, `on SIM 2`), or number (with emoji/Unicode-proof fuzzy Contacts lookup, speakerphone support, and autonomous spoken voice picking), draft WhatsApp & SMS messages by contact name, auto-play Spotify tracks & playlists (`:play` URIs) & control playback/volume, search YouTube, launch Google Maps turn-by-turn directions & nearby search, order food via Bolt Food / Glovo / Hubtel / Chowdeck / Uber Eats, set native alarms & timers, toggle flashlight, and launch any installed app<br>• **Claude-Voice Grade Local STT (`faster-whisper` + Hardware DSP + Silero VAD):** Android `AudioRecord` (`VOICE_COMMUNICATION`) with hardware `NoiseSuppressor`, `AcousticEchoCanceler`, and `AutomaticGainControl` capturing lossless 16kHz PCM WAV + server-side 85Hz crowd-rumble filter, RMS normalization, Silero VAD, and filler/stutter scrubbing ($0 cloud STT cost)<br>• **Live World & Market Tools (0 API keys):** Live FX rates & currency conversion (USD/GBP/EUR to GHS), live Gold (`XAU/USD`) & Crypto (BTC/ETH/SOL), live web search, exact local/world time, live rain & weather forecast (Open-Meteo), trending Ghana news (RSS), and Smart Schedule Planner<br>• **Google Calendar (Work OAuth + Personal iCal `.ics`):** Connect a Work Google Calendar via PKCE loopback sign-in or paste any personal Google Calendar Secret iCal link right from the phone app<br>• **Long-Term Memory Vault**, **Auto-Mined Tribal Brain ("Who Owns What")**, **Personal Reminders**, and **2-Way Telegram Voice/Text Jarvis** |
 | **Safety & Privacy** | • **Prompt-Injection Defenses:** Strips hidden CSS (`display:none`, `font-size:0`), HTML comments, and bidi/zero-width tricks<br>• **Local PII Redaction:** Masks phone numbers, IPv4 addresses, API keys, and case IDs before cloud LLM calls<br>• **Verified `From:` Lock:** Replies can only target the verified original sender (never hijacked by email body instructions)<br>• **Safe Defaults:** Starts with `VIP_AUTO_ACK_ENABLED=false` and `AUTO_ARCHIVE_FYI=false`; atomic DB locking prevents duplicate sends |
@@ -173,6 +172,13 @@ flutter pub get
 EMAILBOT_URL="https://your-server-url:8443" ../scripts/run_flutter.sh apk
 ```
 
+### The App's Screens
+
+- **Today, Mail, Jarvis, Alerts, More.** Write every reply that is owed with one tap, then go through them one by one.
+- **Hands free:** "Hey Jarvis, write all my replies", then "go through my replies". Each is read out; say *send it*, *skip it*, or what should change. Only the word "send" sends a mail.
+- **Natural voice (optional):** under More, Voice and phone, the app fetches a voice of about 145 MB ([Supertonic 3](https://huggingface.co/Supertone/supertonic-3)) and speaks with it on the phone itself. Without it, Android's own voice is used.
+- The build script fetches the speech engine ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), checked by its SHA-256).
+
 ### One-Tap Google Calendar Setup
 Once the server is running and the phone app is connected, open **System → Connections → Google Calendar → Connect**. The app uses a local loopback PKCE flow in your phone's real browser, with no Cloud Console URLs or keys to copy-paste.
 
@@ -211,6 +217,7 @@ Send any **voice note** or **plain-English message** directly to your bot, or us
 All routes except `/api/health` require `Authorization: Bearer <API_AUTH_TOKEN>` (or `?token=` on WebSocket):
 
 - **Core & Live Stream:** `GET /api/health` · `GET /api/status` · `GET /api/llm/health` · `GET /api/audit` · `WS /api/ws`
+- **Mail Desk:** `GET /api/today` · `POST /api/today/done` · `/snooze` · `GET /api/conversations?view=yours|clients|waiting|all&q=` · `GET /api/conversations/{id}` · `POST /api/conversations/{id}/start`
 - **Inbox & Actions:** `GET /api/inbox` · `GET /api/messages/{id}` · `/whatsapp` · `/thread` · `/playbook` · `/ghost-drafts` · `/deja-vu` · `POST /api/messages/{id}/magic-reply` · `/reply` · `/forward`
 - **Approvals & Follow-Ups:** `GET /api/pending` · `POST /api/pending/{id}/send` · `/cancel` · `/discard` · `/revise` · `GET /api/followups` · `GET /api/sla-radar`
 - **War-Room & Automation:** `GET /api/incidents` · `GET /api/blasts` · `GET /api/correlations` · `GET /api/predictions` · `GET /api/missions` · `GET /api/monitors` · `GET /api/tribal` · `GET /api/triage-deck` · `GET /api/eod-wrapup`
@@ -243,7 +250,7 @@ Karl-Duet/
 │   ├── mail/                    # Gmail client, Stage-0 NOC parser, Attachments, WhatsApp formatter
 │   └── security/                # Prompt-injection sanitizer & local PII redactor
 ├── flutter_app/                 # Android, Linux & Web companion app (Siri-style Jarvis Orb)
-├── tests/                       # 119 backend unit, API, connection, provider & regression tests
+├── tests/                       # 231 backend unit, API, mail desk, attachment, connection, provider & regression tests
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -255,9 +262,9 @@ Karl-Duet/
 ## Running Tests
 
 ```bash
-# Backend tests (119 tests: pipeline, races, security, providers, connections, voice, API)
+# Backend tests (231 tests: pipeline, mail desk, attachments, races, security, providers, connections, voice, API)
 .venv/bin/pytest -v
 
-# Flutter analyzer & widget tests (43 tests: Jarvis overlay, wake word, connections, 360dp & nav insets)
+# Flutter analyzer & widget tests (400 tests: every screen at four sizes, mail flows, conversations, voice, connections)
 cd flutter_app && flutter analyze && flutter test
 ```

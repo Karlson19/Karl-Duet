@@ -27,6 +27,15 @@ class VipAckAnalysis(BaseModel):
     summary: str = Field(default="", max_length=400)
     suggested_ack: str = Field(default="", max_length=600)
     reason: str = Field(default="", max_length=400)
+    # What it comes down to for the user, ready to show
+    needs_answer: bool = True
+    title: str = Field(default="", max_length=120)
+    suggestion: str = Field(default="", max_length=300)
+
+    @field_validator("title", "suggestion", "summary", "suggested_ack", "reason", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class HumanTriageResult(BaseModel):
@@ -38,6 +47,15 @@ class HumanTriageResult(BaseModel):
     summary: str = Field(default="", max_length=400)
     injection_detected: bool = False
     key_points: list[str] = Field(default_factory=list)
+    # What it comes down to for the user, ready to show
+    needs_answer: bool = True
+    title: str = Field(default="", max_length=120)
+    suggestion: str = Field(default="", max_length=300)
+
+    @field_validator("title", "suggestion", "summary", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class DraftReplyResult(BaseModel):
@@ -47,6 +65,13 @@ class DraftReplyResult(BaseModel):
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     needs_human_review: bool = True
     notes: str = Field(default="", max_length=300)
+    # What only the user knows; shown next to the draft so nothing is sent with a gap in it
+    missing: str = Field(default="", max_length=300)
+
+    @field_validator("notes", "missing", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class AgentChatResult(BaseModel):

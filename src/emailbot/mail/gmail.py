@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 from datetime import datetime, timezone
 from email.message import EmailMessage as StdEmailMessage
 from email.mime.text import MIMEText
@@ -86,6 +87,39 @@ def _parse_address_list(header_val: str) -> list[str]:
     return [addr.strip().lower() for _, addr in getaddresses([header_val]) if addr.strip()]
 
 
+_VIA_RE = re.compile(r"^(?P<name>.*?)\s+via\s+.+$", re.I)
+
+
+def _real_author(headers: dict[str, str], from_name: str, from_email: str) -> tuple[str, str, str]:
+    """(group address, writer's address, writer's name) behind a Google Group.
+
+    X-Original-Sender is only believed when the group itself is the visible sender or the two agree:
+    anybody can write that header into a mail they send directly.
+    """
+    list_id = re.search(r"<([^<>]+)>", headers.get("list-id", "") or "")
+    if not list_id or not headers.get("x-google-group-id"):
+        return "", "", ""
+    posted = re.search(r"mailto:([^>?\s]+@[^>?\s]+)", headers.get("list-post", "") or "", re.I)
+    group = (posted.group(1) if posted else "").strip().lower()
+    as_list = from_email.replace("@", ".", 1)
+    if not group and as_list == list_id.group(1).strip().lower():
+        group = from_email
+    if not group and "." in list_id.group(1):
+        name, _, domain = list_id.group(1).strip().lower().partition(".")
+        group = f"{name}@{domain}"
+    # The group may post under another of its own addresses, so "Jane via Support" counts as well
+    via = _VIA_RE.match(from_name)
+    same_house = from_email.rsplit("@", 1)[-1] == group.rsplit("@", 1)[-1]
+    if from_email != group and not (via and same_house):
+        return group, "", ""  # the group passed it on unchanged
+    _, writer = parseaddr(headers.get("x-original-sender", ""))
+    writer = writer.strip().lower()
+    if not writer or writer in (group, from_email):
+        return group, "", ""
+    name = (via.group("name") if via else "").strip(" '\"")
+    return group, writer, name or writer.split("@")[0]
+
+
 def parse_gmail_message(raw: dict[str, Any]) -> EmailMessage:
     """Convert a Gmail API message resource (format='full') to EmailMessage."""
     payload = raw.get("payload") or {}
@@ -100,6 +134,7 @@ def parse_gmail_message(raw: dict[str, Any]) -> EmailMessage:
     from_raw = headers.get("from", "")
     from_name, from_email = parseaddr(from_raw)
     _, reply_to_email = parseaddr(headers.get("reply-to", ""))
+    via_group, author_email, author_name = _real_author(headers, from_name.strip(), from_email.strip().lower())
 
     body_text, body_html = _extract_bodies(payload)
     attachments = _extract_attachments(payload)
@@ -119,6 +154,9 @@ def parse_gmail_message(raw: dict[str, Any]) -> EmailMessage:
         from_email=from_email.strip().lower(),
         from_name=from_name.strip(),
         reply_to_email=reply_to_email.strip().lower(),
+        via_group=via_group,
+        author_email=author_email,
+        author_name=author_name,
         to_emails=_parse_address_list(headers.get("to", "")),
         cc_emails=_parse_address_list(headers.get("cc", "")),
         subject=headers.get("subject", ""),
@@ -552,6 +590,20 @@ class GmailProvider:
                     raise
 
         await asyncio.to_thread(_run)
+
+    async def get_draft_text(self, draft_id: str) -> str | None:
+        """The text of a draft as it is now, or None when it is gone."""
+
+        def _run() -> str | None:
+            try:
+                raw = self._service().users().drafts().get(userId="me", id=draft_id, format="full").execute()
+            except HttpError as exc:
+                if exc.resp.status == 404:
+                    return None
+                raise
+            return parse_gmail_message(raw["message"]).body_text
+
+        return await asyncio.to_thread(_run)
 
     async def send_reply(
         self,

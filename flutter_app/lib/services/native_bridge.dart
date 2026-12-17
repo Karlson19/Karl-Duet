@@ -45,6 +45,12 @@ class NativeBridge {
   /// What the user has allowed: mic, hands, notifications, onDeviceSpeech.
   static void Function(Map<String, bool> abilities)? onAbilities;
 
+  /// The assistant button was pressed. [inApp]: Karl Duet itself is open.
+  static void Function(bool inApp)? onCalled;
+
+  /// News about the natural voice: its state, or how far the download is.
+  static void Function(Map<String, dynamic> state)? onVoicePack;
+
   /// The result of something that had to wait for a permission prompt.
   static void Function(Map<String, dynamic> result)? onActionResult;
 
@@ -73,6 +79,10 @@ class NativeBridge {
           onPartial?.call((args['text'] ?? '').toString().trim(), args['inCall'] == true);
         case 'onWakeWordState':
           if (args['active'] != true) onWakeStopped?.call((args['reason'] ?? '').toString());
+        case 'onCalled':
+          onCalled?.call(args['inApp'] == true);
+        case 'onVoicePack':
+          onVoicePack?.call(args.map((k, v) => MapEntry(k.toString(), v)));
         case 'onAbilities':
           onAbilities?.call(_flags(args));
         case 'onDeviceActionResult':
@@ -139,6 +149,30 @@ class NativeBridge {
 
   static Future<bool> eraseBack(int count) async => await _call<bool>('eraseBack', {'count': count}) ?? false;
 
+  /// Fills the title box of the note being written. False when there is none.
+  static Future<bool> setNoteTitle(String title) async => await _call<bool>('setNoteTitle', {'title': title}) ?? false;
+
+  /// Saves and closes the note being written.
+  static Future<bool> closeEditor() async => await _call<bool>('closeEditor') ?? false;
+
+  // --- Working other apps ---
+
+  static Map<String, dynamic> _map(dynamic raw) =>
+      raw is Map ? raw.map((k, v) => MapEntry(k.toString(), v)) : <String, dynamic>{};
+
+  /// What the open app shows, as a numbered list.
+  static Future<Map<String, dynamic>> readScreen() async => _map(await _call<dynamic>('readScreen'));
+
+  /// Presses, types or scrolls. Comes back with "ask" when the user has to agree first.
+  static Future<Map<String, dynamic>> actOnScreen(Map<String, dynamic> step) async =>
+      _map(await _call<dynamic>('actOnScreen', step));
+
+  /// The app the user is looking at; '' on the home screen and in this app.
+  static Future<String> frontApp() async => await _call<String>('frontApp') ?? '';
+
+  static Future<List<String>> installedApps() async =>
+      (await _call<List<dynamic>>('installedApps') ?? const []).map((e) => e.toString()).toList();
+
   /// The small Jarvis bar shown over other apps. Empty [text] hides it; nothing shows inside this app.
   static Future<void> pill(String text, {bool listening = false}) =>
       _call<void>('pill', {'text': text, 'listening': listening});
@@ -152,7 +186,26 @@ class NativeBridge {
   static Future<bool> openAbilitySettings(String which) async =>
       await _call<bool>('openAbilitySettings', {'which': which}) ?? false;
 
+  /// Whether music, a video or a podcast is playing.
+  static Future<bool> musicPlaying() async => await _call<bool>('musicPlaying') ?? false;
+
+  static Future<void> setRestWithScreen(bool on) => _call<void>('restWithScreen', {'on': on});
+
+  /// What is written in the box the cursor is in, in whatever app is open.
+  static Future<String?> pageText() => _call<String>('pageText');
+
   // --- Voice ---
+
+  /// natural: it is on the phone; speaker: which one; percent: download progress, or -1.
+  static Future<Map<String, dynamic>> voiceState() async => _map(await _call<dynamic>('voice'));
+
+  static Future<Map<String, dynamic>> pickVoice(int speaker) async =>
+      _map(await _call<dynamic>('pickVoice', {'speaker': speaker}));
+
+  static Future<void> fetchVoice() => _call<void>('fetchVoice');
+
+  /// Loads the natural voice into memory, so the next answer starts at once.
+  static Future<void> warmVoice() => _call<void>('warmVoice');
 
   static Future<void> speak(String text) async {
     if (!isAndroid || text.trim().isEmpty) return;
@@ -179,7 +232,8 @@ class NativeBridge {
         _ttsWaiters.remove(id);
         return;
       }
-      await completer.future.timeout(const Duration(seconds: 35), onTimeout: () {
+      // Long answers are read to the end: a rough 60 characters in 4 seconds, with room to spare
+      await completer.future.timeout(Duration(seconds: 25 + text.length ~/ 8), onTimeout: () {
         _ttsWaiters.remove(id);
       });
     } catch (_) {

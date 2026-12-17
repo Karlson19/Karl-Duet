@@ -23,6 +23,11 @@ class EmailMessage(BaseModel):
     from_email: str = ""
     from_name: str = ""
     reply_to_email: str = ""
+    # A Google Group can put its own address in From ("Jane via Support <support@...>"). These say who
+    # really wrote it, and through which group. `from_email` stays what the header says: rules match on it.
+    via_group: str = ""
+    author_email: str = ""
+    author_name: str = ""
     to_emails: list[str] = Field(default_factory=list)
     cc_emails: list[str] = Field(default_factory=list)
     subject: str = ""
@@ -36,6 +41,14 @@ class EmailMessage(BaseModel):
 
     def header(self, name: str) -> str:
         return self.headers.get(name.lower(), "")
+
+    @property
+    def written_by(self) -> str:
+        return (self.author_email or self.from_email).strip().lower()
+
+    @property
+    def writer_name(self) -> str:
+        return (self.author_name or self.from_name or self.written_by.split("@")[0]).strip()
 
     def has_label(self, label: str) -> bool:
         target = label.upper()
@@ -89,6 +102,8 @@ class MailProvider(Protocol):
     async def send_draft(self, draft_id: str) -> str: ...
 
     async def delete_draft(self, draft_id: str) -> None: ...
+
+    async def get_draft_text(self, draft_id: str) -> str | None: ...
 
     async def send_reply(
         self,

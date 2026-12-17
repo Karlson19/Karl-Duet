@@ -13,6 +13,9 @@ class NotificationService {
   int _nextId = 1000;
   NotificationActionCallback? onActionTap;
 
+  /// The notification itself was tapped: show what it is about.
+  void Function(String payload)? onOpen;
+
   bool get isReady => _ready;
 
   // Fresh _pop_v3 channel IDs guarantee Android / Samsung One UI upgrades importance
@@ -52,11 +55,21 @@ class NotificationService {
         settings: settings,
         onDidReceiveNotificationResponse: (resp) {
           final aid = resp.actionId;
-          if (aid != null && aid.isNotEmpty && onActionTap != null) {
-            onActionTap!(aid, resp.payload);
+          if (aid != null && aid.isNotEmpty) {
+            onActionTap?.call(aid, resp.payload);
+          } else if (resp.payload?.isNotEmpty ?? false) {
+            onOpen?.call(resp.payload!);
           }
         },
       );
+      // Opened by a tap while the app was closed
+      final start = await _plugin.getNotificationAppLaunchDetails();
+      final tapped = start?.notificationResponse;
+      if (start?.didNotificationLaunchApp == true &&
+          (tapped?.actionId ?? '').isEmpty &&
+          (tapped?.payload ?? '').isNotEmpty) {
+        onOpen?.call(tapped!.payload!);
+      }
 
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
         final androidImpl =
@@ -82,7 +95,7 @@ class NotificationService {
     final channels = [
       AndroidNotificationChannel(
         _chVipBoss,
-        'VIP Boss Pop-Up Alarm',
+        'Answers to VIPs',
         description: 'Heads-up pop-up banner + lock-screen alarm for VIP / Boss emails.',
         importance: Importance.max,
         playSound: true,
@@ -94,7 +107,7 @@ class NotificationService {
       ),
       AndroidNotificationChannel(
         _chOutageStorm,
-        'Outage Storm Pop-Up',
+        'Big outages',
         description: 'Heads-up pop-up alert for correlated multi-server outages.',
         importance: Importance.max,
         playSound: true,
@@ -106,7 +119,7 @@ class NotificationService {
       ),
       AndroidNotificationChannel(
         _chBlastStalled,
-        'Blast Stalled Pop-Up',
+        'Campaigns that stopped',
         description: 'Heads-up pop-up alert for stalled SMS blasts and bank delivery drops.',
         importance: Importance.max,
         playSound: true,
@@ -118,7 +131,7 @@ class NotificationService {
       ),
       AndroidNotificationChannel(
         _chActNow,
-        'Critical Act Now & Reminders Pop-Up',
+        'Urgent and reminders',
         description: 'Heads-up pop-up alerts for critical NOC items, SLA warnings, and reminders.',
         importance: Importance.max,
         playSound: true,
@@ -130,7 +143,7 @@ class NotificationService {
       ),
       AndroidNotificationChannel(
         _chWatch,
-        'NOC Watch Pop-Up',
+        'Worth watching',
         description: 'Heads-up pop-up banner for Watch-tier NOC alerts.',
         importance: Importance.high,
         playSound: true,
@@ -154,30 +167,31 @@ class NotificationService {
     required String actionId,
     required String title,
     required String body,
+    String threadId = '',
   }) async {
     await _show(
       title: title,
       body: body,
       channelId: _chVipBoss,
-      channelName: 'VIP Boss Pop-Up Alarm',
-      subText: 'VIP BOSS',
+      channelName: 'Answers to VIPs',
+      subText: 'VIP',
       accentColor: const Color(0xFFE07352),
       importance: Importance.max,
       priority: Priority.max,
       fullScreenIntent: true,
       linuxUrgency: LinuxNotificationUrgency.critical,
-      payload: 'action:$actionId',
+      payload: 'action:$actionId${threadId.isEmpty ? '' : '|thread:$threadId'}',
       vibrationPattern: _patVipBoss,
       actions: const [
         AndroidNotificationAction(
           'cancel_ack',
-          'Cancel Auto-Ack',
+          'Stop it',
           showsUserInterface: false,
           cancelNotification: true,
         ),
         AndroidNotificationAction(
           'send_ack',
-          'Send Now',
+          'Send now',
           showsUserInterface: false,
           cancelNotification: true,
         ),
@@ -198,8 +212,8 @@ class NotificationService {
           title: title,
           body: body,
           channelId: _chOutageStorm,
-          channelName: 'Outage Storm Pop-Up',
-          subText: 'OUTAGE STORM',
+          channelName: 'Big outages',
+          subText: 'Outage',
           accentColor: const Color(0xFFEF4444),
           importance: Importance.max,
           priority: Priority.max,
@@ -215,8 +229,8 @@ class NotificationService {
           title: title,
           body: body,
           channelId: _chBlastStalled,
-          channelName: 'Blast Stalled Pop-Up',
-          subText: 'BLAST STALLED',
+          channelName: 'Campaigns that stopped',
+          subText: 'Sending stopped',
           accentColor: const Color(0xFFF97316),
           importance: Importance.max,
           priority: Priority.max,
@@ -239,13 +253,13 @@ class NotificationService {
     return const [
       AndroidNotificationAction(
         'mark_read',
-        'Mark Read',
+        'Mark read',
         showsUserInterface: false,
         cancelNotification: true,
       ),
       AndroidNotificationAction(
         'snooze_30',
-        'Snooze 30m',
+        'In 30 minutes',
         showsUserInterface: false,
         cancelNotification: true,
       ),
@@ -257,14 +271,14 @@ class NotificationService {
     required String body,
     String? messageId,
     String? payload,
-    String subText = 'ACT NOW',
+    String subText = 'Act now',
   }) async {
     final effPayload = payload ?? (messageId != null && messageId.isNotEmpty ? 'msg:$messageId' : null);
     await _show(
       title: title,
       body: body,
       channelId: _chActNow,
-      channelName: 'Critical Act Now & Reminders Pop-Up',
+      channelName: 'Urgent and reminders',
       subText: subText,
       accentColor: const Color(0xFFEF4444),
       importance: Importance.max,
@@ -287,8 +301,8 @@ class NotificationService {
       title: title,
       body: body,
       channelId: _chWatch,
-      channelName: 'NOC Watch Pop-Up',
-      subText: 'NOC WATCH',
+      channelName: 'Worth watching',
+      subText: 'To watch',
       accentColor: const Color(0xFFEAB308),
       importance: Importance.high,
       priority: Priority.high,

@@ -1,8 +1,11 @@
 package com.emailbot.command.emailbot_app
 
+import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -10,11 +13,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -31,7 +33,7 @@ import java.util.Locale
  * when closed, while listening, speaking and acting carry on. Use from the main thread.
  */
 class JarvisCore private constructor(private val app: Context) :
-    TextToSpeech.OnInitListener, JarvisEar.Listener, JarvisActions.Host {
+    JarvisEar.Listener, JarvisActions.Host {
 
     companion object {
         var existing: JarvisCore? = null
@@ -49,17 +51,26 @@ class JarvisCore private constructor(private val app: Context) :
     val engine = FlutterEngine(app)
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "karl_duet/native")
     private val main = Handler(Looper.getMainLooper())
-    private val tts = TextToSpeech(app, this)
-    private var ttsReady = false
+    val voice = JarvisVoice(app, ::finishedSpeaking)
     private var utterance: String? = null
     val ear = JarvisEar(app, this)
     private val actions = JarvisActions(app, this)
     private var wakeOn = false
+
+    /** Rest the microphone (and its green dot) while the screen is off. */
+    private var restWithScreen = false
+    private var screenOn = app.getSystemService(PowerManager::class.java).isInteractive
     private var afterPermission: Map<String, Any?>? = null
     private val unmute = Runnable { ear.muted = false }
 
     init {
         channel.setMethodCallHandler(::onCall)
+        ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                screenOn = intent.action == Intent.ACTION_SCREEN_ON
+                applyListening()
+            }
+        }, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     private fun startDart() = engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
@@ -98,8 +109,15 @@ class JarvisCore private constructor(private val app: Context) :
             }
             "setDictating" -> {
                 ear.dictating = call.argument<Boolean>("on") == true
+                applyListening()
                 result.success(null)
             }
+            "restWithScreen" -> {
+                restWithScreen = call.argument<Boolean>("on") == true
+                applyListening()
+                result.success(null)
+            }
+            "musicPlaying" -> result.success(app.getSystemService(AudioManager::class.java).isMusicActive)
             "typeText" -> result.success(
                 JarvisHands.instance?.type(call.argument<String>("text") ?: "")?.name?.lowercase(Locale.US) ?: "no_hands"
             )
@@ -123,8 +141,20 @@ class JarvisCore private constructor(private val app: Context) :
             "openAbilitySettings" -> result.success(openAbilitySettings(call.argument<String>("which") ?: ""))
             "speak" -> result.success(speak(call.argument<String>("text") ?: "", call.argument<String>("utteranceId") ?: "kd_tts"))
             "stopSpeaking" -> {
-                tts.stop()
-                finishedSpeaking(utterance, tellDart = false)
+                voice.stop()
+                result.success(null)
+            }
+            "voice" -> result.success(voiceState())
+            "warmVoice" -> {
+                voice.warm()
+                result.success(null)
+            }
+            "pickVoice" -> {
+                voice.speaker = call.argument<Int>("speaker") ?: 0
+                result.success(voiceState())
+            }
+            "fetchVoice" -> {
+                fetchVoice()
                 result.success(null)
             }
             "openUrl" -> result.success(openUrl(call.argument<String>("url") ?: ""))
@@ -146,7 +176,49 @@ class JarvisCore private constructor(private val app: Context) :
                 @Suppress("UNCHECKED_CAST")
                 actions.run((call.arguments as? Map<String, Any?>) ?: emptyMap()) { result.success(it) }
             }
+            "readScreen" -> onScreen(result, emptyMap<String, Any>()) { it.read() }
+            "actOnScreen" -> {
+                @Suppress("UNCHECKED_CAST")
+                val step = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                onScreen(result, mapOf("result" to "failed", "note" to "Jarvis hands are off")) { it.act(step) }
+            }
+            "pageText" -> result.success(JarvisHands.instance?.pageText())
+            "setNoteTitle" -> onScreen(result, false) { it.setTitle(call.argument<String>("title") ?: "") }
+            "closeEditor" -> onScreen(result, false) { it.closeEditor() }
+            "frontApp" -> result.success(frontApp())
+            "installedApps" -> result.success(actions.installedApps())
             else -> result.notImplemented()
+        }
+    }
+
+    // --- Working other apps ----------------------------------------------------------------------------
+
+    /** Screen work waits for other apps, so it has its own thread. One job at a time, in order. */
+    private val screenWork = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun onScreen(result: MethodChannel.Result, without: Any, job: (JarvisScreen) -> Any) {
+        val screen = JarvisHands.instance?.screen ?: return result.success(without)
+        screenWork.execute {
+            val answer = try {
+                job(screen)
+            } catch (e: Exception) {
+                android.util.Log.w("JarvisScreen", "step failed", e)
+                without
+            }
+            main.post { result.success(answer) }
+        }
+    }
+
+    /** The name of the app the user is looking at, or "" on the home screen, the lock screen and in Karl Duet. */
+    private fun frontApp(): String {
+        val pkg = JarvisHands.instance?.rootInActiveWindow?.packageName?.toString() ?: return ""
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            .let { app.packageManager.resolveActivity(it, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName }
+        if (pkg == app.packageName || pkg == home || pkg == "com.android.systemui") return ""
+        return try {
+            app.packageManager.run { getApplicationLabel(getApplicationInfo(pkg, 0)).toString() }
+        } catch (_: PackageManager.NameNotFoundException) {
+            ""
         }
     }
 
@@ -168,9 +240,49 @@ class JarvisCore private constructor(private val app: Context) :
 
     private fun setWake(on: Boolean) {
         wakeOn = on
-        ear.alwaysOn = on
         if (!on) ear.dictating = false
         WatchdogService.set(app, watch = null, listen = on)
+        applyListening()
+    }
+
+    private fun applyListening() {
+        ear.alwaysOn = wakeOn && (screenOn || !restWithScreen || ear.dictating || inCall)
+    }
+
+    /** The assistant button, or "open Jarvis": listen now, without waiting for the name. */
+    fun onCalled() {
+        voice.stop()
+        voice.warm()
+        channel.invokeMethod("onCalled", mapOf("inApp" to (activity?.isShowing == true)))
+    }
+
+    // --- The natural voice -----------------------------------------------------------------------------
+
+    private var fetching = -1
+
+    private fun voiceState() = mapOf("natural" to voice.natural, "speaker" to voice.speaker, "percent" to fetching)
+
+    private fun fetchVoice() {
+        if (fetching >= 0) return
+        fetching = 0
+        kotlin.concurrent.thread(name = "VoicePack") {
+            val problem = try {
+                VoicePack.fetch(app) { percent ->
+                    main.post {
+                        fetching = percent
+                        channel.invokeMethod("onVoicePack", voiceState())
+                    }
+                }
+                null
+            } catch (e: java.io.IOException) {
+                e.message ?: "The download stopped."
+            }
+            main.post {
+                fetching = -1
+                if (problem == null) voice.packChanged()
+                channel.invokeMethod("onVoicePack", voiceState() + ("problem" to problem))
+            }
+        }
     }
 
     fun onHandsChanged() {
@@ -207,36 +319,24 @@ class JarvisCore private constructor(private val app: Context) :
 
     // --- Speaking ------------------------------------------------------------------------------------
 
-    override fun onInit(status: Int) {
-        if (status != TextToSpeech.SUCCESS) return
-        tts.language = Locale.getDefault().takeIf { tts.isLanguageAvailable(it) >= TextToSpeech.LANG_AVAILABLE } ?: Locale.US
-        tts.setSpeechRate(1.08f)
-        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) { main.post { finishedSpeaking(utteranceId) } }
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { main.post { finishedSpeaking(utteranceId) } }
-            override fun onStop(utteranceId: String?, interrupted: Boolean) { main.post { finishedSpeaking(utteranceId) } }
-        })
-        ttsReady = true
-    }
-
     private fun speak(text: String, id: String): Boolean {
-        if (!ttsReady || text.isBlank()) return false
+        if (text.isBlank()) return false
         utterance = id
         main.removeCallbacks(unmute)
         ear.muted = true
-        val ok = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS
-        if (!ok) finishedSpeaking(id, tellDart = false)
+        val ok = voice.speak(text, id)
+        if (!ok) listenAgain()
         return ok
     }
 
-    private fun finishedSpeaking(id: String?, tellDart: Boolean = true) {
-        if (id == utterance) {
-            utterance = null
-            main.postDelayed(unmute, 180) // let the last syllable leave the room
-        }
-        if (tellDart) channel.invokeMethod("onTtsDone", id ?: "")
+    private fun finishedSpeaking(id: String) {
+        if (id == utterance) listenAgain()
+        channel.invokeMethod("onTtsDone", id)
+    }
+
+    private fun listenAgain() {
+        utterance = null
+        main.postDelayed(unmute, 180) // let the last syllable leave the room
     }
 
     // --- Permissions and settings --------------------------------------------------------------------
@@ -271,12 +371,14 @@ class JarvisCore private constructor(private val app: Context) :
         "hands" to (JarvisHands.instance != null),
         "notifications" to JarvisNotifications.allowed(app),
         "onDeviceSpeech" to JarvisEar.supported(app),
+        "assistant" to (Build.VERSION.SDK_INT >= 29 && app.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_ASSISTANT)),
     )
 
     private fun openAbilitySettings(which: String): Boolean {
         val intent = when (which) {
             "hands" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             "notifications" -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            "assistant" -> Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
             "app" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.packageName}"))
             else -> return false
         }

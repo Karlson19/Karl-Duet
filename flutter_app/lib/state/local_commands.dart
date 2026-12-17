@@ -26,6 +26,17 @@ class TypeWords extends LocalCommand {
   const TypeWords(this.words);
 }
 
+/// Write every reply that is owed, or go through the written ones out loud.
+class MailReplies extends LocalCommand {
+  final bool write;
+  const MailReplies({required this.write});
+}
+
+final _writeReplies = _whole(
+    r"(?:write|draft|prepare|do) (?:all )?(?:of )?(?:my |the )?(?:email |mail |pending )?(?:replies|answers)|(?:draft|answer|reply to) (?:all )?(?:of )?(?:my )?(?:e?mails?|everyone|everybody|everything)");
+final _readReplies = _whole(
+    r"(?:go|run|walk)(?: me)? through (?:all )?(?:my |the )?(?:email |mail |written )?(?:replies|drafts|answers)(?: with me)?|(?:read|review|check)(?: me)? (?:all )?(?:my |the )(?:email |mail |written )?(?:replies|drafts)(?: to me| out| out loud| with me)?");
+
 final _lead = RegExp(
     r"^(?:(?:please|can you|could you|will you|i want you to|i want to|i need to|let me|let's|just|now|then|and)\s+)+",
     caseSensitive: false);
@@ -262,6 +273,9 @@ LocalCommand? parseLocalCommand(String spoken, {bool inCall = false}) {
   } else if (_hangUp.hasMatch(t) || _speakerOn.hasMatch(t) || _speakerOff.hasMatch(t)) {
     return parseCallCommand(spoken, named: true);
   }
+
+  if (_writeReplies.hasMatch(t)) return const MailReplies(write: true);
+  if (_readReplies.hasMatch(t)) return const MailReplies(write: false);
 
   final notes = _openNotesAndType.firstMatch(t);
   if (notes != null) {

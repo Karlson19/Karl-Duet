@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     user_email: str = ""
     user_display_name: str = "User"
     user_aliases: str = ""
+    # More domains that count as your own team, e.g. a sister company (your email's domain always does)
+    team_domains: str = ""
+    # Speak up when a client has waited this long for anybody to answer (0 = never)
+    client_wait_alert_minutes: int = Field(default=60, ge=0, le=1440)
     timezone: str = "UTC"
 
     gmail_credentials_path: Path = Path("data/credentials.json")

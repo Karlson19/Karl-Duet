@@ -96,6 +96,9 @@ class FakeMailProvider:
         self.sent_drafts.append(draft_id)
         return f"sent_{draft_id}"
 
+    async def get_draft_text(self, draft_id: str) -> str | None:
+        return (self.drafts.get(draft_id) or {}).get("body")
+
     async def delete_draft(self, draft_id: str) -> None:
         self.deleted_drafts.append(draft_id)
         self.drafts.pop(draft_id, None)
@@ -537,7 +540,7 @@ async def test_client_sms_escalation_drafts_and_never_auto_sends() -> None:
             thread_id="t_client",
             from_name="Stephan",
             from_email="stephan@partnerbank.com",
-            to_emails=["noc@company.example.com"],
+            to_emails=["alex@company.example.com"],
             subject="PENDING DELIVERY OF SMS (SENDER: FirstBankGH) (NUMBER: 233200000001)",
             body_text="Please can we have an update on number 233200000001?",
         )

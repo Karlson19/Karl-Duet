@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../models/mail_models.dart';
 import '../models/models.dart';
 
 class ApiException implements Exception {
@@ -39,17 +40,22 @@ class EmailBotApi {
     return query == null ? base : base.replace(queryParameters: query);
   }
 
-  Uri buildWebSocketUri() {
+  /// Seconds between the server's signs of life when nothing happens. Each one wakes the phone's mobile
+  /// radio for a while, so they are as rare as the connection survives.
+  static const quietSeconds = 180;
+
+  /// [since]: the last event received, so the server can tell what was missed in between.
+  Uri buildWebSocketUri({int? since}) {
     final httpUri = Uri.parse('$normalizedBaseUrl/api/ws');
     final wsScheme = httpUri.scheme == 'https' ? 'wss' : 'ws';
     return httpUri.replace(
       scheme: wsScheme,
-      queryParameters: {'token': authToken.trim()},
+      queryParameters: {'token': authToken.trim(), 'ping': '$quietSeconds', if (since != null) 'since': '$since'},
     );
   }
 
-  WebSocketChannel connectWebSocket() {
-    return WebSocketChannel.connect(buildWebSocketUri());
+  WebSocketChannel connectWebSocket({int? since}) {
+    return WebSocketChannel.connect(buildWebSocketUri(since: since));
   }
 
   Future<Map<String, dynamic>> _decode(http.Response resp) async {
@@ -339,14 +345,62 @@ class EmailBotApi {
   Future<Map<String, dynamic>> chatWithAgent(
     String message, {
     List<Map<String, String>> history = const [],
+    String onScreen = '',
+    bool canOperate = false,
+    bool overheard = false,
   }) async {
     final resp = await _client
         .post(
           _uri('/api/chat'),
           headers: _headers,
-          body: jsonEncode({'message': message, 'history': history}),
+          body: jsonEncode({
+            'message': message,
+            'history': history,
+            'on_screen': onScreen,
+            'can_operate': canOperate,
+            'overheard': overheard,
+          }),
         )
         .timeout(const Duration(seconds: 45));
+    return await _decode(resp);
+  }
+
+  /// While dictating: is [phrase] words for the page or an order about it? Steps of {do, text}.
+  Future<List<Map<String, dynamic>>> decideDictation(String phrase, {String written = '', bool named = false}) async {
+    final resp = await _client
+        .post(
+          _uri('/api/dictation/decide'),
+          headers: _headers,
+          body: jsonEncode({'phrase': phrase, 'written': written, 'named': named}),
+        )
+        .timeout(const Duration(seconds: 5));
+    final body = await _decode(resp);
+    return ((body['steps'] as List?) ?? const []).whereType<Map>().map(Map<String, dynamic>.from).toList();
+  }
+
+  /// The next thing to press or type in the open app to get [goal] done.
+  Future<Map<String, dynamic>> nextPhoneStep({
+    required String goal,
+    required String app,
+    required List<Map<String, dynamic>> screen,
+    required List<String> history,
+    required List<String> userSaid,
+    required List<String> installed,
+  }) async {
+    final resp = await _client
+        .post(
+          _uri('/api/phone/step'),
+          headers: _headers,
+          body: jsonEncode({
+            'goal': goal,
+            'app': app,
+            'screen': screen,
+            'history': history,
+            'user_said': userSaid,
+            'installed': installed,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
     return await _decode(resp);
   }
 
@@ -475,6 +529,56 @@ class EmailBotApi {
     await _decode(resp);
   }
 
+  // --- Today and Mail ---
+
+  Future<TodayBrief> getToday() async {
+    final resp = await _client.get(_uri('/api/today'), headers: _headers).timeout(const Duration(seconds: 30));
+    return TodayBrief.fromJson(await _decode(resp));
+  }
+
+  Future<void> setTodayDone(String id, {bool undo = false}) async {
+    final resp = await _client
+        .post(_uri('/api/today/done'), headers: _headers, body: jsonEncode({'id': id, 'undo': undo}))
+        .timeout(const Duration(seconds: 15));
+    await _decode(resp);
+  }
+
+  Future<void> snoozeToday(String id, {double hours = 3, bool undo = false}) async {
+    final resp = await _client
+        .post(_uri('/api/today/snooze'), headers: _headers, body: jsonEncode({'id': id, 'hours': hours, 'undo': undo}))
+        .timeout(const Duration(seconds: 15));
+    await _decode(resp);
+  }
+
+  Future<ConversationList> getConversations(String view, {String search = '', int limit = 60}) async {
+    final resp = await _client
+        .get(
+          _uri('/api/conversations', {'view': view, if (search.isNotEmpty) 'q': search, 'limit': '$limit'}),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 20));
+    return ConversationList.fromJson(await _decode(resp));
+  }
+
+  Future<ConversationDetail> getConversation(String threadId) async {
+    final resp = await _client
+        .get(_uri('/api/conversations/$threadId'), headers: _headers)
+        .timeout(const Duration(seconds: 25));
+    return ConversationDetail.fromJson(await _decode(resp));
+  }
+
+  /// Writes the reply and says what only the user can know. It reads the attached files first, so it may take a while.
+  Future<({PendingActionItem draft, String missing})> startReply(String threadId, {String notes = ''}) async {
+    final resp = await _client
+        .post(_uri('/api/conversations/$threadId/start'), headers: _headers, body: jsonEncode({'notes': notes}))
+        .timeout(const Duration(seconds: 120));
+    final body = await _decode(resp);
+    return (
+      draft: PendingActionItem.fromJson((body['action'] as Map).cast<String, dynamic>()),
+      missing: (body['missing'] ?? '').toString(),
+    );
+  }
+
   Future<MagicReplyDraft> generateMagicReply(
     String messageId, {
     required String notes,
@@ -495,6 +599,7 @@ class EmailBotApi {
     required String bodyText,
     String mode = 'draft',
     String? toOverride,
+    List<String>? cc,
   }) async {
     final resp = await _client
         .post(
@@ -504,6 +609,7 @@ class EmailBotApi {
             'body_text': bodyText,
             'mode': mode,
             if (toOverride != null && toOverride.isNotEmpty) 'to_override': toOverride,
+            'cc': ?cc,
           }),
         )
         .timeout(const Duration(seconds: 20));

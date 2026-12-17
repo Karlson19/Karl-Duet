@@ -3,8 +3,7 @@ import 'package:flutter/material.dart';
 import '../services/emailbot_api.dart';
 import '../services/google_connect.dart';
 import '../services/native_bridge.dart';
-import '../theme/ops_theme.dart';
-import 'ops_widgets.dart';
+import 'calm.dart';
 
 /// Connections: one tap to give Jarvis more than the inbox (Google Calendar first).
 class ConnectionsCard extends StatefulWidget {
@@ -107,15 +106,15 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
     final url = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Personal Calendar (iCal)'),
+        title: const Text('Your calendar link'),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'In Google Calendar (web) -> Settings -> your calendar -> Integrate calendar -> copy "Secret address in iCal format".',
-                style: TextStyle(fontSize: 12.5, height: 1.4),
+              Text(
+                'On a computer, open Google Calendar, then Settings. Pick your calendar, open Integrate calendar and copy the secret address in iCal format. Anyone with this link can read your calendar, so only paste it here.',
+                style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(height: 1.45),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -123,8 +122,8 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
                 obscureText: true,
                 autocorrect: false,
                 decoration: const InputDecoration(
-                  labelText: 'Secret iCal URL (https://...basic.ics)',
-                  hintText: 'https://calendar.google.com/calendar/ical/.../basic.ics',
+                  labelText: 'Calendar link',
+                  hintText: 'https://calendar.google.com/…/basic.ics',
                 ),
               ),
             ],
@@ -137,7 +136,7 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
               final v = ctrl.text.trim();
               if (v.isNotEmpty) Navigator.of(ctx).pop(v);
             },
-            child: const Text('Save & Verify'),
+            child: const Text('Save'),
           ),
         ],
       ),
@@ -204,51 +203,26 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final muted = theme.textTheme.bodySmall?.color?.withValues(alpha: 0.72);
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.cable_rounded, color: OpsColors.accent, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text('Connections',
-                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800)),
-                ),
-                IconButton(
-                  tooltip: 'Check again',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _busyId == null ? _load : null,
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                ),
-              ],
-            ),
-            Text('Sign in once on Google\'s page. No console, no keys to copy.',
-                style: theme.textTheme.bodySmall?.copyWith(color: muted)),
-            const SizedBox(height: 8),
-            if (_loading)
-              const SizedBox(
-                height: 132, // about two rows, so the screen below doesn't jump when they load
-                child: Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
-              )
-            else if (_loadError != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(_loadError!, style: theme.textTheme.bodySmall?.copyWith(color: muted)),
-              )
-            else
-              for (var i = 0; i < _items.length; i++) ...[
-                if (i > 0) Divider(height: 1, color: theme.dividerColor.withValues(alpha: 0.6)),
-                _row(theme, _items[i], muted),
-              ],
-          ],
+    if (_loading) return const Placeholders(rows: 3, height: 84);
+    if (_loadError != null) {
+      return Notice(icon: Icons.cloud_off_rounded, text: _loadError!, action: 'Try again', onAction: _load);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (i, item) in _items.indexed) ...[
+          if (i > 0) const Divider(height: 1),
+          _row(theme, item, mutedOf(context)),
+        ],
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: _busyId == null ? _load : null,
+            child: const Text('Check again'),
+          ),
         ),
-      ),
+      ],
     );
   }
 
@@ -260,15 +234,11 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
     final error = _errors[id];
     final detail = busy
         ? (kind == 'ical'
-            ? 'Checking your private iCal calendar feed…'
+            ? 'Checking your calendar link…'
             : 'Waiting for you to finish on Google\'s page…')
         : (item['detail'] as String?) ?? (item['description'] as String? ?? '');
 
-    // Only the compact badge sits beside the name; buttons go under the description so the
-    // text keeps its width on a 320px phone.
-    final Widget? badge = status == 'connected' && !busy
-        ? const SignalBadge(label: 'CONNECTED', color: OpsColors.healthy, icon: Icons.check_rounded)
-        : null;
+    final connected = status == 'connected' && !busy;
     final List<Widget> actions = busy
         ? [
             const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
@@ -279,7 +249,7 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
                 ? [
                     OutlinedButton(
                       onPressed: _busyId == null ? () => _connectIcal(item) : null,
-                      child: const Text('Update Link'),
+                      child: const Text('Change the link'),
                     ),
                     TextButton(
                       onPressed: _busyId == null ? () => _disconnectIcal(item) : null,
@@ -287,40 +257,38 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
                     ),
                   ]
                 : [
-                    FilledButton.tonal(
+                    OutlinedButton(
+                      style: quietButton(context),
                       onPressed: _busyId == null ? () => _connectIcal(item) : null,
-                      child: const Text('Add iCal Link'),
+                      child: const Text('Add the calendar link'),
                     ),
                   ])
             : status == 'needs_api'
                 ? [
-                    FilledButton.tonal(onPressed: () => _openEnableLink(item), child: const Text('Enable API')),
+                    OutlinedButton(
+                      style: quietButton(context),
+                      onPressed: () => _openEnableLink(item), child: const Text('Switch it on at Google')),
                     TextButton(onPressed: _load, child: const Text('Check again')),
                   ]
                 : status == 'connected'
                     ? const []
                     : [
-                        FilledButton.tonal(
+                        OutlinedButton(
+                      style: quietButton(context),
                           onPressed: _busyId == null ? () => _connect(item) : null,
                           child: Text(status == 'reconnect' ? 'Reconnect' : 'Connect'),
                         ),
                       ];
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.symmetric(vertical: 16),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: OpsColors.accent.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(_iconFor(id), size: 19, color: OpsColors.accent),
+          Padding(
+            padding: const EdgeInsets.only(top: 1, right: 16),
+            child: Icon(_iconFor(id), size: 22, color: muted),
           ),
-          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -328,14 +296,18 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
                 Row(
                   children: [
                     Expanded(
-                      child: Text(item['name'] as String? ?? id,
-                          style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
+                      child: Text(item['name'] as String? ?? id, style: theme.textTheme.titleMedium),
                     ),
-                    if (badge != null) ...[const SizedBox(width: 8), badge],
+                    if (connected)
+                      Text(
+                        'Connected',
+                        style: theme.textTheme.bodyMedium
+                            ?.copyWith(color: goodOf(context), fontWeight: FontWeight.w600),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 2),
-                Text(detail, style: theme.textTheme.bodySmall?.copyWith(color: muted, height: 1.35)),
+                Text(detail, style: theme.textTheme.bodyMedium?.copyWith(color: muted, height: 1.45)),
                 if (actions.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Wrap(
@@ -351,11 +323,11 @@ class _ConnectionsCardState extends State<ConnectionsCard> with WidgetsBindingOb
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Icon(Icons.error_outline_rounded, size: 16, color: OpsColors.actNow),
+                        Icon(Icons.error_outline_rounded, size: 18, color: badOf(context)),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(error,
-                              style: theme.textTheme.bodySmall?.copyWith(color: OpsColors.actNow, height: 1.35)),
+                              style: theme.textTheme.bodyMedium?.copyWith(color: badOf(context), height: 1.45)),
                         ),
                       ],
                     ),

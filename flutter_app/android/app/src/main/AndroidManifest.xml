@@ -42,6 +42,44 @@
             </intent-filter>
         </activity>
 
+        <!-- The phone's assistant button: starts listening over whatever is open, then gets out of the way -->
+        <activity
+            android:name=".JarvisCallActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- The same under its own name, so "Hey Google, open Jarvis" works -->
+        <activity-alias
+            android:name=".TalkToJarvis"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="Jarvis"
+            android:targetActivity=".JarvisCallActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Testing over USB. Only adb holds DUMP; no app on the phone can send to this. -->
+        <receiver
+            android:name=".JarvisTestReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.emailbot.TEST" />
+            </intent-filter>
+        </receiver>
+
         <!-- Keeps live alerts and "Hey Jarvis" running with the app closed -->
         <service
             android:name=".WatchdogService"
@@ -113,6 +151,9 @@
         </intent>
         <intent>
             <action android:name="android.speech.RecognitionService"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE"/>
         </intent>
         <intent>
             <action android:name="android.intent.action.MAIN"/>

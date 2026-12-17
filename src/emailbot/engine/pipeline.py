@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import random
@@ -15,6 +16,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from emailbot.approvals.base import ApprovalChannel, NullApprovalChannel
 from emailbot.config import HumanRule, NocRule, RulesConfig, Settings, VipSenderRule, save_rules
 from emailbot.db import Database, FollowUpItem, PendingAction, utc_now, utc_now_iso
+from emailbot.engine import attention, autopilot, dictation
+from emailbot.engine.conversations import Conversation, transcript
+from emailbot.engine.desk import MailDesk
+from emailbot.engine.today import Today
 from emailbot.engine.blasts import (
     KV_LAST_WEEKLY_DIGEST,
     aggregate_blast_campaigns,
@@ -98,11 +103,9 @@ from emailbot.engine.writing_dna import (
     format_writing_dna_for_prompt,
     learn_writing_dna,
 )
-from emailbot.mail.attachments import analyze_attachment, is_meaningful_attachment
+from emailbot.mail.attachments import analyze_attachment, excerpt, is_meaningful_attachment
 from emailbot.engine.prompts import (
     build_agent_chat_prompts,
-    build_human_draft_prompts,
-    build_human_triage_prompts,
     build_magic_reply_prompts,
     build_revision_prompts,
     build_vip_ack_prompts,
@@ -122,7 +125,7 @@ from emailbot.logging_setup import get_logger
 from emailbot.mail.base import EmailMessage, MailProvider
 from emailbot.mail.noc_classifier import Stage0Result, classify_stage0
 from emailbot.mail.noc_entities import extract_entities
-from emailbot.security.pii_redactor import redact_for_cloud_llm
+from emailbot.security.pii_redactor import redact_for_cloud_llm, redact_screen_text
 from emailbot.security.prompt_guard import (
     clean_generated_reply,
     detect_local_injection_signals,
@@ -148,6 +151,33 @@ KV_RESOLVED_INCIDENTS = "resolved_incidents_json"
 
 # Pending-action statuses a user (or the ticker) may still act on
 OPEN_ACTION_STATUSES = frozenset({"pending", "editing"})
+
+MAX_FILE_BYTES = 26_000_000  # Gmail's own limit is 25 MB
+CHAT_FILE_CHARS = 6000
+
+
+_ABOUT_FILES_RE = re.compile(
+    r"\b(?:attach\w*|files?|documents?|pdf|excel|sheet|spreadsheet|csv|word|doc|slides?|presentation|screenshots?|pictures?|images?|"
+    r"photos?|reports?|invoices?|contracts?|letters?|forms?|lists?|receipts?|recordings?|voice ?notes?|zip|logs?|totals?|figures|numbers)\b",
+    re.I,
+)
+
+
+def _file_key(message_id: str, att: dict[str, Any]) -> str:
+    """Gmail hands out a new attachment id every time it is asked, so the file goes by its name and size."""
+    return f"r2:{message_id}:{att.get('filename') or ''}:{att.get('size') or 0}"
+
+
+def _unread(why: str) -> dict[str, Any]:
+    return {"summary": why, "extracted_text": "", "key_findings": [], "provider": "unread", "unread": True}
+
+
+def _for_screen(analysis: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A phone needs the gist of a 200-page file, not all of it."""
+    if analysis is None:
+        return None
+    text = str(analysis.get("extracted_text") or "")
+    return {**analysis, "extracted_text": f"{text[:6000]}\n[…]" if len(text) > 6000 else text}
 
 
 def _h(val: object) -> str:
@@ -211,7 +241,17 @@ class EmailPipeline:
         # Message IDs currently being processed; stops two overlapping polls handling the same email.
         self._in_flight: set[str] = set()
         self._speech_vocab: tuple[datetime, list[str]] | None = None
-        self._chat_body_cache: dict[str, str] = {}  # message id -> cleaned text, for chat follow-ups
+        # message id -> (cleaned text, subject, attachments), for chat follow-ups
+        self._chat_body_cache: dict[str, tuple[str, str, list[dict[str, Any]]]] = {}
+        self._file_locks: dict[str, asyncio.Lock] = {}
+        self.desk = MailDesk(self)
+        self.today = Today(self)
+
+    def local_zone(self) -> ZoneInfo | timezone:
+        try:
+            return ZoneInfo(self.settings.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return timezone.utc
 
     def reload_rules(self, new_rules: RulesConfig) -> None:
         self.rules = new_rules
@@ -472,6 +512,8 @@ class EmailPipeline:
         await self.db.increment_daily_counter("emails_seen")
 
         if stage0.kind == "skip_self_or_system":
+            if not msg.has_label("DRAFT") and (msg.has_label("SENT") or stage0.reason == "self_sent_email"):
+                await self.desk.own_message(msg)
             await self.db.mark_processed(
                 msg.id, msg.thread_id, msg.from_email, msg.subject, "system_skip", "", stage0.reason
             )
@@ -484,14 +526,19 @@ class EmailPipeline:
         if stage0.kind == "automated_noc":
             return await self._handle_automated_noc(msg, stage0, now=now)
 
-        if stage0.vip_rule is not None:
-            await self._maybe_record_commitment(msg, is_vip=True)
-            return await self._handle_vip_message(
-                msg, stage0.vip_rule, is_bootstrap_backlog=is_bootstrap_backlog, now=now
-            )
-
-        await self._maybe_record_commitment(msg, is_vip=False)
-        return await self._handle_general_human_message(msg)
+        # Read the whole conversation first: who wrote to whom, and has somebody answered already?
+        conv = await self.desk.look(msg)
+        not_mine = self.desk.why_no_draft(conv, msg.id)
+        if not not_mine:
+            await self._maybe_record_commitment(msg, is_vip=stage0.vip_rule is not None)
+        try:
+            if stage0.vip_rule is not None:
+                return await self._handle_vip_message(
+                    msg, stage0.vip_rule, conv, not_mine, is_bootstrap_backlog=is_bootstrap_backlog, now=now
+                )
+            return await self._handle_general_human_message(msg, conv, not_mine)
+        finally:
+            await self.desk.settle(conv)
 
     async def _handle_automated_noc(
         self, msg: EmailMessage, stage0: Stage0Result, *, now: datetime | None = None
@@ -647,6 +694,8 @@ class EmailPipeline:
         self,
         msg: EmailMessage,
         vip_rule: VipSenderRule,
+        conv: Conversation,
+        not_mine: str,
         *,
         is_bootstrap_backlog: bool = False,
         now: datetime | None = None,
@@ -657,7 +706,7 @@ class EmailPipeline:
             await self.mail.apply_labels(msg.id, add_labels=[act_label, "INBOX"])
 
         sanitized = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet)
-        att_ctx = await self._build_attachment_context(msg)
+        att_ctx = await self._build_attachment_context(msg, conv)
         combined_text = f"{sanitized.text}\n\n{att_ctx}".strip() if att_ctx else sanitized.text
         local_signals = detect_local_injection_signals(sanitized, msg.subject)
         redacted = redact_for_cloud_llm(combined_text)
@@ -675,6 +724,7 @@ class EmailPipeline:
             subject=msg.subject,
             body=redacted.text,
             writing_dna_prompt=dna_prompt,
+            earlier=redact_for_cloud_llm(transcript(conv, limit=6, chars=600)).text if len(conv.turns) > 1 else "",
         )
 
         try:
@@ -695,6 +745,7 @@ class EmailPipeline:
                 f"<b>Snippet:</b> {_h((msg.snippet or sanitized.text)[:300])}\n\n"
                 f"⚠️ All LLM providers failed — please reply directly in Gmail!"
             )
+            await self.desk.record(conv, is_vip=True)
             await self.db.mark_processed(
                 msg.id, msg.thread_id, msg.from_email, msg.subject, "vip", act_label, "vip_llm_failed_alerted"
             )
@@ -730,9 +781,20 @@ class EmailPipeline:
         if is_bootstrap_backlog:
             allowed = False
             block_reasons.append("bootstrap_backlog_no_auto_send")
+        if not_mine:
+            allowed = False
+            block_reasons.append(not_mine)
+        reading = HumanTriageResult(
+            needs_answer=analysis.needs_answer,
+            title=analysis.title,
+            summary=analysis.summary,
+            suggestion=analysis.suggestion,
+            urgency="act_now" if analysis.intent == "urgent_call_now" else "watch",
+        )
+        await self.desk.record(conv, reading, is_vip=True)
 
         # If VIP email is purely aimed at someone else (e.g., passive CC), send an FYI ping without drafting
-        if analysis.intent == "not_directed_at_user" and not allowed:
+        if not_mine or (analysis.intent == "not_directed_at_user" and not allowed):
             await self.approvals.notify_noc_alert(
                 tier="watch",
                 rule_name=f"vip_cc_fyi:{vip_rule.name}",
@@ -823,6 +885,7 @@ class EmailPipeline:
                 "vip_ack_queued",
                 {
                     "action_id": action_id,
+                    "thread_id": msg.thread_id,
                     "recipient": to_email,
                     "subject": msg.subject,
                     "send_after": send_after,
@@ -881,38 +944,25 @@ class EmailPipeline:
         )
         return "vip_draft_needs_approval"
 
-    async def _handle_general_human_message(self, msg: EmailMessage) -> str:
+    async def _handle_general_human_message(self, msg: EmailMessage, conv: Conversation, not_mine: str) -> str:
         sanitized = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet)
-        att_ctx = await self._build_attachment_context(msg)
-        combined_text = f"{sanitized.text}\n\n{att_ctx}".strip() if att_ctx else sanitized.text
+        att_ctx = await self._build_attachment_context(msg, conv)
         local_signals = detect_local_injection_signals(sanitized, msg.subject)
-        redacted = redact_for_cloud_llm(combined_text)
+        sender = msg.written_by or msg.from_email
 
-        sys_t, usr_t = build_human_triage_prompts(
-            persona=self.rules.persona,
-            human_rules=self.rules.human_rules,
-            user_aliases=self.settings.alias_list(),
-            sender_display=msg.from_raw or msg.from_email,
-            to_emails=msg.to_emails,
-            cc_emails=msg.cc_emails,
-            subject=msg.subject,
-            body=redacted.text,
-        )
+        async def finish(outcome: str, label: str = "", summary: str = "") -> str:
+            await self.db.mark_processed(
+                msg.id, msg.thread_id, sender, msg.subject, "human", label, outcome, summary=summary[:260]
+            )
+            return outcome
 
         try:
-            triage_res = await self.llm.generate_structured(
-                system_prompt=sys_t,
-                user_prompt=usr_t,
-                response_model=HumanTriageResult,
-                temperature=0.1,
-            )
-            triage = triage_res.data
+            triage = await self.desk.understand(conv, attachments=att_ctx)
         except AllLLMProvidersExhaustedError as exc:
             log.warning("human_triage_llm_exhausted", message_id=msg.id, error=str(exc))
-            await self.db.mark_processed(
-                msg.id, msg.thread_id, msg.from_email, msg.subject, "human", "", "human_llm_failed"
-            )
-            return "human_llm_failed"
+            await self.desk.record(conv)  # still shows in the app, just without the AI's words
+            return await finish("human_llm_failed")
+        await self.desk.record(conv, triage, is_vip=False)
 
         matched_rule: HumanRule | None = None
         if triage.matched_rule:
@@ -921,126 +971,119 @@ class EmailPipeline:
                     matched_rule = r
                     break
 
+        # Mail somebody else is dealing with is never urgent for the user, however loud it sounds
+        handled = conv.state in ("handled", "team") and bool(not_mine)
+        urgency = "fyi" if handled else triage.urgency
         label = (
-            matched_rule.label
-            if (matched_rule and matched_rule.label)
-            else self.settings.label_for_tier(triage.urgency)
+            matched_rule.label if (matched_rule and matched_rule.label and not handled) else self.settings.label_for_tier(urgency)
         )
         if not self.settings.dry_run and self.settings.apply_gmail_labels and label:
-            add_lbls = [label, "INBOX"] if triage.urgency == "act_now" else [label]
+            add_lbls = [label, "INBOX"] if urgency == "act_now" else [label]
             await self.mail.apply_labels(msg.id, add_labels=add_lbls)
 
-        if not triage.should_respond or (matched_rule and matched_rule.action == "skip"):
-            if triage.urgency == "act_now":
+        skip = matched_rule is not None and matched_rule.action == "skip"
+        if not_mine or not triage.should_respond or skip:
+            if urgency == "act_now" and triage.needs_answer:
                 await self.approvals.notify_noc_alert(
                     tier="act_now",
                     rule_name=matched_rule.name if matched_rule else "human_urgent_fyi",
-                    sender=msg.from_name or msg.from_email,
+                    sender=msg.writer_name,
                     subject=msg.subject,
                     snippet=triage.summary or msg.snippet[:200],
                 )
-            await self.db.mark_processed(
-                msg.id, msg.thread_id, msg.from_email, msg.subject, "human", label, "human_triaged_no_reply"
-            )
-            return "human_triaged_no_reply"
+            if not_mine:
+                await self.db.record_audit("no_draft_needed", msg.id, msg.thread_id, {"why": not_mine})
+            return await finish("human_triaged_no_reply", label, triage.summary or msg.snippet)
 
-        # Stage 2: Draft reply (never auto-sent for non-VIP!)
-        audience = self._audience_for_email(msg.from_email)
-        dna_prompt = await self.get_writing_dna_prompt(audience=audience)
-        sys_d, usr_d = build_human_draft_prompts(
-            persona=self.rules.persona,
-            matched_rule=matched_rule,
-            key_points=triage.key_points,
-            sender_display=msg.from_raw or msg.from_email,
-            to_emails=msg.to_emails,
-            cc_emails=msg.cc_emails,
-            subject=msg.subject,
-            body=redacted.text,
-            writing_dna_prompt=dna_prompt,
-        )
+        # Written to the user and still unanswered: draft the reply (never sent by itself)
+        turn = conv.turn(msg.id)
+        assert turn is not None  # `look` always includes the message itself
         try:
-            draft_res = await self.llm.generate_structured(
-                system_prompt=sys_d,
-                user_prompt=usr_d,
-                response_model=DraftReplyResult,
-                temperature=0.3,
+            written = await self.desk.write(
+                conv,
+                turn,
+                reading=triage,
+                attachments=att_ctx,
+                rule_instructions=matched_rule.instructions if matched_rule else "",
+                tone=matched_rule.tone if matched_rule else "",
             )
-            reply_text = clean_generated_reply(
-                draft_res.data.reply_text, self.rules.persona.forbidden_phrases
-            )
-            notes = draft_res.data.notes
         except AllLLMProvidersExhaustedError:
-            await self.db.mark_processed(
-                msg.id, msg.thread_id, msg.from_email, msg.subject, "human", label, "human_draft_llm_failed"
-            )
-            return "human_draft_llm_failed"
+            return await finish("human_draft_llm_failed", label, triage.summary or msg.snippet)
 
+        notes = f"Only you know: {written.missing}" if written.missing else written.notes
         if triage.injection_detected or local_signals:
             notes = f"⚠️ Potential prompt injection detected. {notes}".strip()
 
-        to_email = resolve_safe_reply_recipient(msg)
+        to_email, cc_emails = self.desk.reply_targets(msg)
+        action = await self.create_draft_action(
+            msg,
+            body=written.reply_text,
+            to_email=to_email,
+            cc_emails=cc_emails,
+            rule_name=matched_rule.name if matched_rule else "general_human",
+            summary=triage.summary or msg.snippet[:200],
+        )
+
+        should_ask = (matched_rule is None or matched_rule.action == "ask") or triage.urgency == "act_now"
+        if should_ask:
+            tg_ref = await self.approvals.notify_approval_card(action, urgency=triage.urgency, notes=notes)
+            if tg_ref:
+                await self.db.update_pending_action(
+                    action.id, telegram_chat_id=tg_ref[0], telegram_message_id=tg_ref[1]
+                )
+        await finish("human_draft_created", label, triage.summary or msg.snippet)
+        await self.db.record_audit(
+            "human_draft_created",
+            msg.id,
+            msg.thread_id,
+            {"action_id": action.id, "rule": action.rule_name, "urgency": triage.urgency},
+        )
+        return "human_draft_created"
+
+    async def create_draft_action(
+        self,
+        msg: EmailMessage,
+        *,
+        body: str,
+        to_email: str,
+        cc_emails: list[str],
+        rule_name: str,
+        summary: str,
+    ) -> PendingAction:
+        """Saves a reply as a Gmail draft and puts it up for approval. Nothing is sent."""
         draft_id = ""
         if not self.settings.dry_run:
-            draft_id = await self.mail.create_reply_draft(msg, reply_text, to_email=to_email)
+            draft_id = await self.mail.create_reply_draft(msg, body, to_email=to_email, cc_emails=cc_emails)
             if self.settings.label_ai_drafted:
                 await self.mail.apply_labels(msg.id, add_labels=[self.settings.label_ai_drafted])
-
-        now_dt = utc_now()
-        action_id = uuid.uuid4().hex[:10]
+        now = utc_now()
+        stamp = now.isoformat(timespec="seconds")
         action = PendingAction(
-            id=action_id,
+            id=uuid.uuid4().hex[:10],
             kind="approval_draft",
             message_id=msg.id,
             thread_id=msg.thread_id,
             recipient=to_email,
-            cc="",
+            cc=", ".join(cc_emails),
             subject=msg.subject,
             draft_id=draft_id,
-            draft_body=reply_text,
-            original_summary=triage.summary or msg.snippet[:200],
-            rule_name=matched_rule.name if matched_rule else "general_human",
+            draft_body=body,
+            original_summary=summary,
+            rule_name=rule_name,
             status="pending",
             send_after=None,
-            expires_at=(now_dt + timedelta(hours=self.settings.approval_ttl_hours)).isoformat(
-                timespec="seconds"
-            ),
+            expires_at=(now + timedelta(hours=self.settings.approval_ttl_hours)).isoformat(timespec="seconds"),
             telegram_chat_id=None,
             telegram_message_id=None,
             rfc_message_id=msg.rfc_message_id,
             references=msg.references,
             vip_email="",
-            created_at=now_dt.isoformat(timespec="seconds"),
-            updated_at=now_dt.isoformat(timespec="seconds"),
+            created_at=stamp,
+            updated_at=stamp,
         )
         await self.db.create_pending_action(action)
-
-        should_ask = (matched_rule is None or matched_rule.action == "ask") or triage.urgency == "act_now"
-        if should_ask:
-            tg_ref = await self.approvals.notify_approval_card(
-                action, urgency=triage.urgency, notes=notes
-            )
-            if tg_ref:
-                await self.db.update_pending_action(
-                    action_id, telegram_chat_id=tg_ref[0], telegram_message_id=tg_ref[1]
-                )
-
-        await self.db.mark_processed(
-            msg.id,
-            msg.thread_id,
-            msg.from_email,
-            msg.subject,
-            "human",
-            label,
-            "human_draft_created",
-            summary=triage.summary or msg.snippet[:260],
-        )
-        await self.db.record_audit(
-            "human_draft_created",
-            msg.id,
-            msg.thread_id,
-            {"action_id": action_id, "rule": action.rule_name, "urgency": triage.urgency},
-        )
-        return "human_draft_created"
+        self.events.publish("draft_ready", {"action_id": action.id, "thread_id": msg.thread_id, "subject": msg.subject})
+        return action
 
     # --- Background worker: due delayed VIP acks & stale expiry ---
 
@@ -1078,8 +1121,7 @@ class EmailPipeline:
                 if not action.message_id.startswith("sim_") and await self.mail.has_user_replied_after(
                     action.thread_id, action.message_id, self.settings.user_email
                 ):
-                    if action.draft_id and not self.settings.dry_run:
-                        await self.mail.delete_draft(action.draft_id)
+                    await self.desk.drop_draft(action)
                     await self.db.update_pending_action(action.id, status="aborted_user_replied")
                     await self.approvals.update_action_card(
                         action, "✋ Auto-ack aborted — you already replied in this thread."
@@ -1088,6 +1130,18 @@ class EmailPipeline:
                         "vip_auto_ack_aborted_user_replied", action.message_id, action.thread_id, {"id": action.id}
                     )
                     outcomes.append(f"{action.id}:aborted_user_replied")
+                    continue
+                answered_by = await self.desk.answered_meanwhile(action)
+                if answered_by:
+                    await self.desk.drop_draft(action)
+                    await self.db.update_pending_action(action.id, status="aborted_answered", draft_id="")
+                    await self.approvals.update_action_card(
+                        action, f"✋ Auto-ack stopped — {answered_by} already answered."
+                    )
+                    await self.db.record_audit(
+                        "vip_auto_ack_aborted_answered", action.message_id, action.thread_id, {"id": action.id}
+                    )
+                    outcomes.append(f"{action.id}:aborted_answered")
                     continue
             except Exception as exc:
                 # Pre-send check failed (e.g. Gmail hiccup): release the claim so the next tick retries.
@@ -1122,6 +1176,7 @@ class EmailPipeline:
                 )
                 await self._register_vip_followup(action, sent_msg_id, now=now)
                 self.events.publish("action_updated", {"action_id": action.id, "status": "sent"})
+                await self.desk.refresh(action.thread_id)
             except Exception as exc:
                 log.error("delayed_ack_post_send_bookkeeping_failed", action_id=action.id, error=str(exc))
         return outcomes
@@ -1209,7 +1264,7 @@ class EmailPipeline:
             )
             self.events.publish(
                 "followup_nudged",
-                {"id": item.id, "recipient": item.recipient, "subject": item.subject},
+                {"id": item.id, "thread_id": item.thread_id, "recipient": item.recipient, "subject": item.subject},
             )
             outcomes.append(f"{item.id}:nudged")
         return outcomes
@@ -1251,7 +1306,7 @@ class EmailPipeline:
             if await self.mail.has_user_replied_after(
                 action.thread_id, action.message_id, self.settings.user_email
             ):
-                await self.mail.delete_draft(action.draft_id)
+                await self.desk.drop_draft(action)
                 await self.db.update_pending_action(
                     action.id, status="cleaned_user_replied", draft_id=""
                 )
@@ -1268,7 +1323,7 @@ class EmailPipeline:
                     if created.tzinfo is None:
                         created = created.replace(tzinfo=timezone.utc)
                     if ts - created >= timedelta(days=max_days):
-                        await self.mail.delete_draft(action.draft_id)
+                        await self.desk.drop_draft(action)
                         await self.db.update_pending_action(
                             action.id, status="cleaned_stale", draft_id=""
                         )
@@ -1379,17 +1434,17 @@ class EmailPipeline:
         summary = f" :: {str(row['summary'])[:160]}" if row.get("summary") else ""
         return f"  - [{badge}] {stamp} | {row['sender']} | {str(row['subject'])[:90]}{repeats}{summary}"
 
-    async def _read_email_for_chat(self, message_id: str) -> str:
-        """Body of one email, cleaned and wrapped as untrusted. "" when it can't be read in time."""
+    async def _read_email_for_chat(self, message_id: str) -> tuple[str, str, list[dict[str, Any]]]:
+        """Body of one email, cleaned and wrapped as untrusted, its subject and its files. "" when it can't be read in time."""
         if message_id in self._chat_body_cache:
             return self._chat_body_cache[message_id]
         try:
             msg = await asyncio.wait_for(self.mail.get_message(message_id), timeout=4.0)
         except Exception as exc:  # chat still works from the summary line
             log.warning("chat_email_read_failed", error=type(exc).__name__)
-            return ""
+            return "", "", []
         if msg is None:
-            return ""
+            return "", "", []
         clean = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet, max_chars=1300)
         received = _to_local(msg.received_at, self.settings.timezone)
         sent = received.strftime("%a %d %b %H:%M")
@@ -1402,8 +1457,10 @@ class EmailPipeline:
         )
         if len(self._chat_body_cache) >= 64:
             self._chat_body_cache.pop(next(iter(self._chat_body_cache)))
-        self._chat_body_cache[message_id] = text
-        return text
+        found = self._chat_body_cache[message_id] = (
+            text, msg.subject, [a for a in msg.attachments or [] if is_meaningful_attachment(a)]
+        )
+        return found
 
     async def _recall_emails(
         self, question: str, history: list[dict[str, str]], local_now: datetime
@@ -1442,7 +1499,7 @@ class EmailPipeline:
             where = f" from {window.label}" if window else ""
             lines.append(f"EMAILS MATCHING THIS QUESTION{where} (best match first, {len(hits)} found):")
             lines += [self._chat_row(g) for g in group_similar(hits[:40], limit=8)]
-            lines += await self._full_text(hits[:2])
+            lines += await self._full_text(hits[:2], question)
         elif window is not None and (is_work_question(question) or not (terms or window.label == "today")):
             rows = await self.db.search_processed(start=window.start, end=window.end, limit=600)
             tally: dict[str, int] = {}
@@ -1452,7 +1509,7 @@ class EmailPipeline:
             counts = ", ".join(f"{n} {name}" for name, n in tally.items()) or "none"
             lines.append(f"EMAILS FROM {window.label.upper()}: {len(rows)} total ({counts}). Repeats grouped:")
             lines += [self._chat_row(g) for g in group_similar(rows)]
-            lines += await self._full_text([r for r in rows if r["category"] == "vip"][:2])
+            lines += await self._full_text([r for r in rows if r["category"] == "vip"][:2], question)
         else:
             if terms and is_work_question(question):
                 lines.append(
@@ -1462,10 +1519,23 @@ class EmailPipeline:
             return lines, False
         return lines, True
 
-    async def _full_text(self, rows: list[dict[str, Any]]) -> list[str]:
-        bodies = await asyncio.gather(*(self._read_email_for_chat(str(r["message_id"])) for r in rows))
-        found = [b for b in bodies if b]
-        return ["Full text of the best matches:", *found] if found else []
+    async def _full_text(self, rows: list[dict[str, Any]], question: str) -> list[str]:
+        mails = await asyncio.gather(*(self._read_email_for_chat(str(r["message_id"])) for r in rows))
+        lines = ["Full text of the best matches:", *(text for text, _, _ in mails if text)]
+        files = [
+            (str(row["message_id"]), f', attached to "{subject[:80]}"', att)
+            for row, (_, subject, atts) in zip(rows, mails, strict=True)
+            for att in atts
+        ]
+        # Files of people's mail were read when it arrived. A report nobody opened yet takes a moment, so
+        # only wait for it when the question is about it.
+        asked = bool(_ABOUT_FILES_RE.search(question))
+        if not asked:
+            files = [f for f in files if await self.db.get_attachment_analysis(_file_key(f[0], f[2]))]
+        text = await self._files_text(files, about=question, max_chars=CHAT_FILE_CHARS, most=4, patience=22.0)
+        if text:  # a stranger's words stay marked as data, also when they come in a file
+            lines.append(f"<untrusted_email>\n{text.replace('</untrusted_email>', '[/untrusted_email]')}\n</untrusted_email>")
+        return lines if len(lines) > 1 else []
 
     async def _build_chat_context(self, question: str, history: list[dict[str, str]]) -> str:
         """What the model needs for this question, most relevant first, kept short so answers stay fast."""
@@ -1516,6 +1586,7 @@ class EmailPipeline:
                 lines.append(
                     f"  - [{item['risk'].upper()}] {item['person']} ({item['minutes_waiting']}m waiting) | {item['subject'][:55]}"
                 )
+        lines += await self.desk.for_chat(question)
         if pending:
             lines.append(f"Open Pending Approvals/Countdowns ({len(pending)}):")
             for p in pending[:8]:
@@ -1529,7 +1600,7 @@ class EmailPipeline:
         if re.search(r"\b(?:who|whose|whom|handles?|owner|responsible|contact)\b", low_q):
             tribal = await self.db.list_tribal_owners(limit=15)
             if tribal:
-                lines.append("NALO Tribal Owners (Who handles what):")
+                lines.append("Team Owners (Who handles what):")
                 for tr in tribal[:8]:
                     lines.append(
                         f"  - {tr['topic_label']} -> {tr['owner_name']} <{tr['owner_email']}> ({tr['mention_count']}x)"
@@ -1543,17 +1614,24 @@ class EmailPipeline:
             recent = [r for r in await self.db.list_processed_messages(limit=120) if r["message_id"] not in seen]
             lines.append("VIP and ACT NOW emails from the last 3 days, then the newest others (repeats grouped):")
             lines += [self._chat_row(g) for g in group_similar(urgent + recent, limit=18)]
-            lines += await self._full_text([r for r in urgent if r["category"] == "vip"][:2])
-        return redact_for_cloud_llm("\n".join(lines)).text[:7500]
+            lines += await self._full_text([r for r in urgent if r["category"] == "vip"][:2], question)
+        context = "\n".join(lines)
+        limit = 7500 + (CHAT_FILE_CHARS + 1500 if "[ATTACHED FILES CONTENT]" in context else 0)
+        return redact_for_cloud_llm(context).text[:limit]
 
     async def chat_with_agent(
         self,
         message: str,
         *,
         history: list[dict[str, str]] | None = None,
+        on_screen: str = "",
+        can_operate: bool = False,
+        overheard: bool = False,
     ) -> dict[str, object]:
         """Unified Jarvis brain: handles Memory Vault, Timed Reminders, Tribal Lookups, and live mailbox Q&A."""
         clean_msg = (message or "").strip()
+        if overheard and not await self._said_to_jarvis(clean_msg, history or []):
+            return {"answer": "", "for_me": False, "suggested_action": "none", "device_action": None, "highlights": []}
 
         # 1. Instant 'Remember that ...' -> Long-Term Memory Vault
         rem_fact = detect_remember_intent(clean_msg)
@@ -1642,7 +1720,8 @@ class EmailPipeline:
                 tz_name=self.settings.timezone,
             )
 
-        if is_web_search_query(clean_msg):
+        # With an app open, "search for ..." means in that app
+        if is_web_search_query(clean_msg) and not (can_operate and on_screen):
             return await answer_web_search(llm=self.llm, user_query=clean_msg)
 
         snapshot = await self._build_chat_context(clean_msg, history or [])
@@ -1651,6 +1730,8 @@ class EmailPipeline:
             context_snapshot=snapshot,
             user_message=clean_msg,
             history=history or [],
+            on_screen=on_screen,
+            can_operate=can_operate,
         )
         res = await self.llm.generate_structured(
             system_prompt=sys_p,
@@ -1660,7 +1741,9 @@ class EmailPipeline:
             fast=True,
         )
         # The snapshot above holds text from strangers' emails, so the model's action is only a suggestion
-        device_action = sanitize_llm_device_action(res.data.device_action, message=clean_msg, history=history)
+        device_action = sanitize_llm_device_action(
+            res.data.device_action, message=clean_msg, history=history, can_operate=can_operate
+        )
         answer = res.data.answer
         if device_action is None and res.data.device_action:
             log.warning("llm_device_action_rejected", type=str(res.data.device_action.get("type"))[:30])
@@ -1679,6 +1762,67 @@ class EmailPipeline:
             "latency_ms": res.latency_ms,
         }
         return await self._enrich_device_action(out)
+
+    async def _said_to_jarvis(self, heard: str, history: list[dict[str, str]]) -> bool:
+        try:
+            res = await self.llm.generate_structured(
+                system_prompt=attention.SYSTEM_PROMPT,
+                user_prompt=attention.build_user_prompt(heard, history),
+                response_model=attention.AttentionDecision,
+                temperature=0.0,
+                fast=True,
+            )
+        except AllLLMProvidersExhaustedError:
+            return False  # butting into somebody's conversation is worse than having to be called again
+        return res.data.for_me
+
+    async def decide_dictation(
+        self, phrase: str, *, written: str = "", title: str = "", named: bool = False
+    ) -> list[dict[str, str]]:
+        """Is [phrase] words for the note, or an order about it? See engine/dictation.py."""
+        phrase = " ".join(phrase.split())
+        try:
+            res = await self.llm.generate_structured(
+                system_prompt=dictation.SYSTEM_PROMPT,
+                user_prompt=dictation.build_user_prompt(phrase, written, title=title, named=named),
+                response_model=dictation.DictationDecision,
+                temperature=0.1,
+                fast=True,
+            )
+        except AllLLMProvidersExhaustedError:
+            return [{"do": "type", "text": phrase}]  # never lose what was said
+        return dictation.tidy_decision(res.data, phrase=phrase, written=written)
+
+    async def next_phone_step(
+        self,
+        *,
+        goal: str,
+        app: str,
+        screen: list[dict[str, Any]],
+        history: list[str],
+        user_said: list[str],
+        installed: list[str],
+    ) -> dict[str, Any]:
+        """The next thing to press or type for [goal]. Raises AllLLMProvidersExhaustedError when no AI answers."""
+        shown = [
+            {**el, **{k: redact_screen_text(str(el[k])) for k in ("label", "value") if el.get(k)}} for el in screen
+        ]
+        steps_so_far = list(history)
+        for _ in range(2):
+            res = await self.llm.generate_structured(
+                system_prompt=autopilot.SYSTEM_PROMPT,
+                user_prompt=autopilot.build_user_prompt(
+                    goal=goal, app=app, screen=shown, history=steps_so_far, user_said=user_said, installed=installed
+                ),
+                response_model=autopilot.PhoneStep,
+                temperature=0.1,
+                fast=True,
+            )
+            wrong = autopilot.check_step(res.data, shown)
+            if not wrong:
+                return {**res.data.model_dump(), "latency_ms": res.latency_ms}
+            steps_so_far.append(f"your last choice did not work: {wrong}")
+        return {"do": "wait", "id": -1, "text": "", "submit": False, "say": "Looking again", "latency_ms": res.latency_ms}
 
     # --- Interactive button actions (called by TelegramApprovalChannel) ---
 
@@ -1729,6 +1873,7 @@ class EmailPipeline:
         if action.kind == "vip_delayed_ack" and action.vip_email:
             await self._register_vip_followup(action, sent_msg_id)
         self.events.publish("action_updated", {"action_id": action.id, "status": "sent"})
+        await self.desk.refresh(action.thread_id)
         return "✅ Reply sent!"
 
     async def cancel_or_keep_draft(self, action_id: str) -> str:
@@ -1961,15 +2106,28 @@ class EmailPipeline:
             msg = await self.mail.get_message(message_id)
             if msg is None:
                 raise LookupError("Message not found in mailbox.")
-            san = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet, max_chars=3000)
-            att_ctx = await self._build_attachment_context(msg)
-            full_raw = f"{san.text or msg.snippet}\n\n{att_ctx}".strip() if att_ctx else (san.text or msg.snippet)
-            sender_name = msg.from_name
-            sender_email = msg.from_email
-            subject = msg.subject
-            body_text = redact_for_cloud_llm(full_raw).text
+            conv = await self.desk.look(msg)
+            turn = conv.turn(msg.id)
+            if turn is None:
+                raise LookupError("Message not found in mailbox.")
+            try:
+                written = await self.desk.write(
+                    conv, turn, notes=rough_notes, tone=tone,
+                    attachments=await self._build_attachment_context(msg, conv, about=rough_notes),
+                )
+            except AllLLMProvidersExhaustedError:
+                return {
+                    "reply_text": rough_notes.strip(),
+                    "rationale": "No AI service answered, so these are your own words.",
+                    "provider": "local:fallback",
+                }
+            return {
+                "reply_text": written.reply_text or rough_notes.strip(),
+                "rationale": f"Only you know: {written.missing}" if written.missing else written.notes,
+                "provider": "conversation",
+            }
 
-        audience = "boss" if tone == "boss" else ("teammate" if "@nalosolutions.com" in sender_email.lower() else "client")
+        audience = "boss" if tone == "boss" else self._audience_for_email(sender_email)
         dna_prompt = await self.get_writing_dna_prompt(audience=audience)
         sys_p, usr_p = build_magic_reply_prompts(
             persona=self.rules.persona,
@@ -2008,6 +2166,7 @@ class EmailPipeline:
         body_text: str,
         mode: str = "draft",
         to_override: str | None = None,
+        cc: list[str] | None = None,
     ) -> dict[str, Any]:
         """Send or save a threaded Gmail reply directly from Karl Duet's Message Reader."""
         if message_id.startswith("sim_"):
@@ -2015,23 +2174,27 @@ class EmailPipeline:
         msg = await self.mail.get_message(message_id)
         if msg is None:
             raise LookupError("Message not found in mailbox.")
-        to_email = (to_override or "").strip() or resolve_safe_reply_recipient(msg)
+        to_email, everyone = self.desk.reply_targets(msg)
+        to_email = (to_override or "").strip() or to_email
+        # Without a list from the app, everybody already on the mail stays on it
+        copies = [e for e in (everyone if cc is None else cc) if e and e != to_email]
         if not to_email:
             raise ValueError("Could not determine safe reply recipient.")
 
         if self.settings.dry_run:
-            return {"status": f"dry_run_{mode}", "to": to_email}
+            return {"status": f"dry_run_{mode}", "to": to_email, "cc": copies}
 
         if mode == "send":
-            sent_id = await self.mail.send_reply(msg, body_text.strip(), to_email=to_email)
+            sent_id = await self.mail.send_reply(msg, body_text.strip(), to_email=to_email, cc_emails=copies)
             await self.db.increment_daily_counter("manual_approved_sends")
             await self.db.record_audit("direct_reply_sent", msg.id, msg.thread_id, {"to": to_email, "sent_id": sent_id})
             self.events.publish("action_updated", {"message_id": msg.id, "status": "replied"})
-            return {"status": "sent", "sent_id": sent_id, "to": to_email}
+            await self.desk.refresh(msg.thread_id)
+            return {"status": "sent", "sent_id": sent_id, "to": to_email, "cc": copies}
 
-        draft_id = await self.mail.create_reply_draft(msg, body_text.strip(), to_email=to_email)
+        draft_id = await self.mail.create_reply_draft(msg, body_text.strip(), to_email=to_email, cc_emails=copies)
         await self.db.record_audit("direct_draft_saved", msg.id, msg.thread_id, {"to": to_email, "draft_id": draft_id})
-        return {"status": "draft_saved", "draft_id": draft_id, "to": to_email}
+        return {"status": "draft_saved", "draft_id": draft_id, "to": to_email, "cc": copies}
 
     async def forward_to_colleague(
         self,
@@ -2204,7 +2367,7 @@ class EmailPipeline:
         found = extract_owed_commitment(
             subject=msg.subject,
             body=san.text or msg.snippet,
-            sender_email=msg.from_email,
+            sender_email=msg.written_by,
             user_email=self.settings.user_email,
             user_aliases=self.settings.alias_list(),
             is_vip=is_vip,
@@ -2216,7 +2379,7 @@ class EmailPipeline:
             commitment_id=cid,
             message_id=msg.id,
             thread_id=msg.thread_id,
-            sender=msg.from_name or msg.from_email,
+            sender=msg.writer_name,
             subject=msg.subject,
             excerpt=found["excerpt"],
             kind=found["kind"],
@@ -2254,7 +2417,7 @@ class EmailPipeline:
             msg = await self.mail.get_message(mid)
             if not msg:
                 continue
-            if await self.mail.has_user_replied_after(msg.thread_id, msg.id, self.settings.user_email):
+            if self.desk.why_no_draft(await self.desk.look(msg), msg.id):
                 continue
             before = len(await self.db.list_open_commitments())
             await self._maybe_record_commitment(msg, is_vip=(row.get("category") == "vip"))
@@ -2325,7 +2488,7 @@ class EmailPipeline:
         }
 
         for m in raw_msgs:
-            m_email = m.from_email.lower().strip()
+            m_email = m.written_by
             is_self = bool(user_email and m_email == user_email) or m.has_label("SENT")
             m_domain = m_email.split("@", 1)[1] if "@" in m_email else ""
             is_teammate = bool(user_domain and m_domain == user_domain and not is_self)
@@ -2333,11 +2496,11 @@ class EmailPipeline:
             clean = san.text or m.snippet
             ts_iso = m.received_at.isoformat(timespec="seconds")
 
-            if seen_target and (is_teammate or is_self) and not m.has_label("DRAFT"):
+            if seen_target and (is_self or (is_teammate and m_email != target.written_by)) and not m.has_label("DRAFT"):
                 teammate_reply = {
                     "replied": True,
-                    "by": "You" if is_self else (m.from_name or m.from_email),
-                    "email": m.from_email,
+                    "by": "You" if is_self else m.writer_name,
+                    "email": m_email,
                     "at": ts_iso,
                     "snippet": clean[:180],
                     "is_self": is_self,
@@ -2349,8 +2512,8 @@ class EmailPipeline:
                 {
                     "id": m.id,
                     "from": m.from_raw or m.from_email,
-                    "from_name": m.from_name or m.from_email,
-                    "from_email": m.from_email,
+                    "from_name": m.writer_name,
+                    "from_email": m_email,
                     "is_self": is_self,
                     "is_teammate": is_teammate,
                     "received_at": ts_iso,
@@ -2432,7 +2595,8 @@ class EmailPipeline:
         if low in vip_set:
             return "boss"
         domain = self.settings.user_email.split("@", 1)[1].lower() if "@" in self.settings.user_email else "nalosolutions.com"
-        if domain and domain in low:
+        own = {domain, *(d.strip().lower().lstrip("@") for d in self.settings.team_domains.split(",") if d.strip())}
+        if low.rsplit("@", 1)[-1].rstrip(">") in own:
             return "teammate"
         return "client"
 
@@ -2776,71 +2940,91 @@ class EmailPipeline:
 
     # --- 5. Attachment & Error-Screenshot Vision Brain ---
 
-    async def _build_attachment_context(
-        self,
-        msg: EmailMessage,
-        *,
-        max_attachments: int = 3,
-        max_chars: int = 2400,
-    ) -> str:
-        """Automatically inspect meaningful email attachments (cached in SQLite) so AI drafts never ask for info already attached."""
-        meaningful = [a for a in (msg.attachments or []) if is_meaningful_attachment(a)]
-        if not meaningful:
-            return ""
-        blocks: list[str] = []
-        used = 0
-        for att in meaningful[:max_attachments]:
-            att_id = str(att.get("attachment_id") or "")
-            fname = str(att.get("filename") or "attachment")
-            mime = str(att.get("mime_type") or "application/octet-stream")
-            size = int(att.get("size") or 0)
-            if not att_id or size > 4_000_000:
-                continue
-            ck = f"{msg.id}:{att_id}"
-            try:
-                analysis = await self.db.get_attachment_analysis(ck)
-                if analysis is None:
-                    raw = await self.mail.get_attachment_bytes(msg.id, att_id)
-                    if not raw:
-                        continue
-                    analysis = await analyze_attachment(
-                        self.settings,
-                        raw,
-                        filename=fname,
-                        mime_type=mime,
-                        email_subject=msg.subject,
-                    )
+    async def _read_file(self, message_id: str, subject: str, att: dict[str, Any], *, again: bool = False) -> dict[str, Any]:
+        """What is in one attached file; read once, then remembered."""
+        name = str(att.get("filename") or "attachment")
+        size = int(att.get("size") or 0)
+        key = _file_key(message_id, att)
+        known = None if again else await self.db.get_attachment_analysis(key)
+        if known is not None:
+            return known
+        lock = self._file_locks.setdefault(key, asyncio.Lock())
+        async with lock:  # the draft and the chat may want the same file at the same moment
+            known = None if again else await self.db.get_attachment_analysis(key)
+            if known is not None:
+                return known
+            if size > MAX_FILE_BYTES:
+                analysis = _unread(f"{name} is {size // 1_000_000} MB, too big for me. Open it in Gmail.")
+            else:
+                raw = await self.mail.get_attachment_bytes(message_id, str(att.get("attachment_id") or ""))
+                if not raw:
+                    return _unread("Gmail did not give me this file.")
+                # The same file comes again in every reply: a signature banner, a forwarded report
+                same = f"sha:{hashlib.sha256(raw).hexdigest()}"
+                analysis = (None if again else await self.db.get_attachment_analysis(same)) or await analyze_attachment(
+                    self.settings, raw, filename=name, mime_type=str(att.get("mime_type") or ""), email_subject=subject
+                )
+            # A busy AI service is no reason to remember "could not read it" for ever
+            if "just now" not in analysis["summary"]:
+                for k in {key, same} if size <= MAX_FILE_BYTES else {key}:
                     await self.db.save_attachment_analysis(
-                        cache_key=ck,
-                        message_id=msg.id,
-                        filename=fname,
-                        mime_type=mime,
-                        size_bytes=size or len(raw),
-                        analysis=analysis,
+                        cache_key=k, message_id=message_id, filename=name, mime_type=str(att.get("mime_type") or ""),
+                        size_bytes=size, analysis=analysis,
                     )
-                summary = str(analysis.get("summary") or "").strip()
-                findings = [str(x).strip() for x in (analysis.get("key_findings") or []) if str(x).strip()]
-                extracted = str(analysis.get("extracted_text") or "").strip()
-                parts = [f"--- Attachment: {fname} ({mime}) ---"]
-                if summary:
-                    parts.append(f"Summary: {summary}")
-                if findings:
-                    parts.append("Key details: " + " | ".join(findings[:5]))
-                if extracted:
-                    remain = max(250, max_chars - used - 200)
-                    parts.append(f"Contents:\n{extracted[:remain]}")
-                block = "\n".join(parts)
-                blocks.append(block)
-                used += len(block)
-                if used >= max_chars:
-                    break
-            except Exception as exc:
-                log.debug("auto_attachment_read_failed", message_id=msg.id, filename=fname, error=str(exc))
-                continue
+        self._file_locks.pop(key, None)
+        return analysis
 
-        if not blocks:
+    async def _files_text(
+        self, files: list[tuple[str, str, dict[str, Any]]], *, about: str, max_chars: int, most: int = 6, patience: float = 90.0
+    ) -> str:
+        """The contents of (message id, where it came from, attachment) files, cut down to what matters for [about]."""
+        files = files[:most]
+        if not files:
             return ""
+
+        async def read(message_id: str, att: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return await asyncio.wait_for(asyncio.shield(self._read_file(message_id, about[:160], att)), timeout=patience)
+            except Exception as exc:
+                log.warning("attachment_read_failed", message_id=message_id, error=type(exc).__name__)
+                return _unread("I am still reading this file." if isinstance(exc, TimeoutError) else "I could not open this file.")
+
+        read_files = await asyncio.gather(*(read(mid, att) for mid, _, att in files))
+        # Small files in full; what they leave over goes to the long ones
+        sizes = [len(str(a.get("extracted_text") or "")) for a in read_files]
+        shares = [0] * len(files)
+        left = max_chars
+        for n, i in enumerate(sorted(range(len(files)), key=lambda i: sizes[i])):
+            shares[i] = min(sizes[i], left // (len(files) - n))
+            left -= shares[i]
+        blocks = []
+        for (_, where, att), analysis, share in zip(files, read_files, shares, strict=True):
+            head = f"--- File: {att.get('filename') or 'attachment'}{where} ---"
+            if analysis.get("unread"):
+                blocks.append(f"{head}\nNOT READ: {analysis['summary']}")
+                continue
+            parts = [head, str(analysis.get("summary") or "")]
+            facts = [str(f) for f in analysis.get("key_findings") or []]
+            if facts:
+                parts.append("Worked out from the file: " + " / ".join(facts[:8]))
+            if words := excerpt(str(analysis.get("extracted_text") or ""), about, max(400, share)):
+                parts.append(f"Contents:\n{words}")
+            blocks.append("\n".join(parts))
         return "[ATTACHED FILES CONTENT]\n" + "\n\n".join(blocks)
+
+    async def _build_attachment_context(
+        self, msg: EmailMessage, conv: Conversation | None = None, *, about: str = "", max_chars: int = 9000
+    ) -> str:
+        """What is in the files of this mail, and of the mails before it in the conversation."""
+        about = f"{msg.subject}\n{about}\n{msg.body_text or msg.snippet}"[:4000]
+        files = [(msg.id, "", a) for a in msg.attachments or []]
+        seen = {(a.get("filename"), a.get("size")) for _, _, a in files}
+        for turn in reversed(conv.turns if conv else []):
+            for a in turn.attachments if turn.id != msg.id else ():
+                if (a.get("filename"), a.get("size")) not in seen:
+                    seen.add((a.get("filename"), a.get("size")))
+                    files.append((turn.id, f", sent earlier by {turn.name} on {turn.at:%a %d %b}", a))
+        return await self._files_text([f for f in files if is_meaningful_attachment(f[2])], about=about, max_chars=max_chars)
 
     async def get_message_attachments(
         self, message_id: str, *, raw_attachments: list[dict[str, Any]] | None = None
@@ -2853,12 +3037,9 @@ class EmailPipeline:
             if msg is None:
                 return []
             atts = msg.attachments
-        out: list[dict[str, Any]] = []
-        for att in atts:
-            ck = f"{message_id}:{att.get('attachment_id', '')}"
-            cached = await self.db.get_attachment_analysis(ck)
-            out.append({**att, "analysis": cached})
-        return out
+        return [
+            {**att, "analysis": _for_screen(await self.db.get_attachment_analysis(_file_key(message_id, att)))} for att in atts
+        ]
 
     async def analyze_message_attachments(
         self, message_id: str, *, force_refresh: bool = False
@@ -2868,43 +3049,9 @@ class EmailPipeline:
         msg = await self.mail.get_message(message_id)
         if msg is None:
             raise LookupError("Message not found in mailbox.")
-        results: list[dict[str, Any]] = []
-        for att in msg.attachments[:5]:
-            att_id = str(att.get("attachment_id") or "")
-            fname = str(att.get("filename") or "attachment")
-            mime = str(att.get("mime_type") or "application/octet-stream")
-            size = int(att.get("size") or 0)
-            ck = f"{message_id}:{att_id}"
-            cached = None if force_refresh else await self.db.get_attachment_analysis(ck)
-            if cached:
-                results.append({**att, "analysis": cached})
-                continue
-            if size > 4_000_000:
-                analysis = {
-                    "summary": f"{fname} is {size // 1024}KB (exceeds 4MB inline download cap).",
-                    "extracted_text": "",
-                    "key_findings": ["Open directly in Gmail to inspect large attachment."],
-                    "provider": "size_cap",
-                }
-            else:
-                raw = await self.mail.get_attachment_bytes(message_id, att_id)
-                analysis = await analyze_attachment(
-                    self.settings,
-                    raw,
-                    filename=fname,
-                    mime_type=mime,
-                    email_subject=msg.subject,
-                )
-            await self.db.save_attachment_analysis(
-                cache_key=ck,
-                message_id=message_id,
-                filename=fname,
-                mime_type=mime,
-                size_bytes=size,
-                analysis=analysis,
-            )
-            results.append({**att, "analysis": analysis})
-        return results
+        files = msg.attachments[:8]
+        read = await asyncio.gather(*(self._read_file(message_id, msg.subject, a, again=force_refresh) for a in files))
+        return [{**att, "analysis": _for_screen(analysis)} for att, analysis in zip(files, read, strict=True)]
 
     # --- 6. Maintenance Shield & Ops Deadline Calendar ---
 
@@ -3037,13 +3184,13 @@ class EmailPipeline:
             msg = await self.mail.get_message(message_id)
             if msg is None:
                 raise LookupError("Message not found in mailbox.")
-            san = sanitize_email_content(msg.body_text, msg.body_html, msg.snippet, max_chars=2400)
-            att_ctx = await self._build_attachment_context(msg)
-            full_raw = f"{san.text or msg.snippet}\n\n{att_ctx}".strip() if att_ctx else (san.text or msg.snippet)
-            sender_name = msg.from_name
-            sender_email = msg.from_email
+            conv = await self.desk.look(msg)
+            said = transcript(conv, limit=6, chars=700)
+            att_ctx = await self._build_attachment_context(msg, conv)
+            sender_name = msg.writer_name
+            sender_email = msg.written_by
             subject = msg.subject
-            body_text = redact_for_cloud_llm(full_raw).text
+            body_text = redact_for_cloud_llm(f"{said}\n\n{att_ctx}".strip()).text
 
         audience = self._audience_for_email(sender_email)
         dna_prompt = await self.get_writing_dna_prompt(audience=audience)

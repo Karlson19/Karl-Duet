@@ -25,6 +25,11 @@ class JarvisHands : AccessibilityService() {
     }
 
     private var pill: JarvisPill? = null
+    val screen = JarvisScreen(this)
+
+    /** "package/class" of the window that opened last. */
+    @Volatile var window = ""
+        private set
 
     override fun onServiceConnected() {
         instance = this
@@ -32,7 +37,12 @@ class JarvisHands : AccessibilityService() {
         JarvisCore.get(this).onHandsChanged()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.packageName == packageName) return
+        val name = event.className?.toString() ?: return
+        // Keyboards and menus announce themselves too; only screens and dialogs matter here
+        if (name.endsWith("Activity") || name.contains("Dialog")) window = "${event.packageName}/$name"
+    }
 
     override fun onInterrupt() {}
 
@@ -100,6 +110,20 @@ class JarvisHands : AccessibilityService() {
         val needsSpace = before != null && !before.isWhitespace() && before !in "([{\"'/@#-" &&
             text.firstOrNull()?.isLetterOrDigit() == true
         return if (needsSpace) " $text" else text
+    }
+
+    /** What is written in the box the cursor is in, or null when there is none (or it holds a password). */
+    fun pageText(): String? {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val im = inputMethod
+            val connection = im?.currentInputConnection
+            if (im != null && connection != null && im.currentInputStarted) {
+                if (isPassword(im.currentInputEditorInfo?.inputType ?: 0)) return null
+                connection.getSurroundingText(12_000, 12_000, 0)?.text?.toString()?.takeIf(String::isNotBlank)?.let { return it }
+            }
+        }
+        val field = focusedField()?.takeUnless { it.isPassword || it.isShowingHintText } ?: return null
+        return field.text?.toString()
     }
 
     /** Removes the last [count] characters before the cursor ("scratch that"). */

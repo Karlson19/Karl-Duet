@@ -16,12 +16,14 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 from emailbot import __version__
 from emailbot.config import RulesConfig, Settings, save_rules
 from emailbot.engine.pipeline import EmailPipeline, RevisionUnavailableError
 from emailbot.connections.google import ConnectError, GoogleConnect
+from emailbot.llm.router import AllLLMProvidersExhaustedError
 from emailbot.llm.voice import VoiceTranscriptionError, transcribe_audio
 from emailbot.logging_setup import get_logger
 from emailbot.mail.report_formatter import format_structured_report
@@ -55,6 +57,25 @@ class MarkReadRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     history: list[dict[str, str]] = Field(default_factory=list)
+    on_screen: str = Field(default="", max_length=80)  # the app open on the phone, when it isn't ours
+    can_operate: bool = False  # Jarvis hands are on, so the phone can work other apps
+    overheard: bool = False  # said without the name in an open conversation: maybe for somebody else in the room
+
+
+class DictationRequest(BaseModel):
+    phrase: str = Field(min_length=1, max_length=2000)
+    written: str = Field(default="", max_length=20000)
+    title: str = Field(default="", max_length=200)
+    named: bool = False
+
+
+class PhoneStepRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=1200)
+    app: str = Field(default="", max_length=80)
+    screen: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    history: list[str] = Field(default_factory=list, max_length=60)
+    user_said: list[str] = Field(default_factory=list, max_length=20)
+    installed: list[str] = Field(default_factory=list, max_length=200)
 
 
 class SimulateVipRequest(BaseModel):
@@ -82,6 +103,17 @@ class DirectReplyRequest(BaseModel):
     body_text: str = Field(min_length=1, max_length=8000)
     mode: str = Field(default="draft", pattern=r"^(draft|send)$")
     to_override: str | None = None
+    cc: list[str] | None = Field(default=None, max_length=20)  # None: everybody already on the mail
+
+
+class TodayItemRequest(BaseModel):
+    id: str = Field(min_length=3, max_length=2000)
+    undo: bool = False
+    hours: float = Field(default=3, ge=0, le=24 * 14)
+
+
+class StartRequest(BaseModel):
+    notes: str = Field(default="", max_length=2000)
 
 
 class ForwardRequest(BaseModel):
@@ -205,6 +237,7 @@ def create_api_app(
         description="Self-hosted NOC triage & VIP auto-ack backend API for Flutter / mobile clients.",
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=800)  # the phone is often on mobile data
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -368,7 +401,27 @@ def create_api_app(
 
     @app.post("/api/chat", dependencies=[Depends(require_auth)])
     async def chat_with_agent(body: ChatRequest) -> dict[str, Any]:
-        return await pipeline.chat_with_agent(body.message, history=body.history)
+        return await pipeline.chat_with_agent(
+            body.message, history=body.history, on_screen=body.on_screen, can_operate=body.can_operate,
+            overheard=body.overheard,
+        )
+
+    @app.post("/api/dictation/decide", dependencies=[Depends(require_auth)])
+    async def decide_dictation(body: DictationRequest) -> dict[str, Any]:
+        steps = await pipeline.decide_dictation(
+            body.phrase, written=body.written, title=body.title, named=body.named
+        )
+        return {"steps": steps}
+
+    @app.post("/api/phone/step", dependencies=[Depends(require_auth)])
+    async def phone_step(body: PhoneStepRequest) -> dict[str, Any]:
+        try:
+            return await pipeline.next_phone_step(
+                goal=body.goal, app=body.app, screen=body.screen, history=body.history,
+                user_said=body.user_said, installed=body.installed,
+            )
+        except AllLLMProvidersExhaustedError as exc:
+            raise HTTPException(status_code=503, detail="No AI provider answered.") from exc
 
     @app.post("/api/test/simulate-vip", dependencies=[Depends(require_auth)])
     async def simulate_vip(body: SimulateVipRequest | None = None) -> dict[str, Any]:
@@ -670,11 +723,59 @@ def create_api_app(
                 body_text=body.body_text,
                 mode=body.mode,
                 to_override=body.to_override,
+                cc=body.cc,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    # --- Today and Mail ---
+
+    @app.get("/api/today", dependencies=[Depends(require_auth)])
+    async def today() -> dict[str, Any]:
+        return await pipeline.today.brief()
+
+    @app.post("/api/today/done", dependencies=[Depends(require_auth)])
+    async def today_done(body: TodayItemRequest) -> dict[str, Any]:
+        try:
+            await pipeline.today.done(body.id, undo=body.undo)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {"status": "open" if body.undo else "done"}
+
+    @app.post("/api/today/snooze", dependencies=[Depends(require_auth)])
+    async def today_snooze(body: TodayItemRequest) -> dict[str, Any]:
+        try:
+            return {"until": await pipeline.today.snooze(body.id, 0 if body.undo else body.hours)}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/conversations", dependencies=[Depends(require_auth)])
+    async def conversations(
+        view: str = Query(default="yours", pattern=r"^(yours|clients|waiting|all)$"),
+        q: str = Query(default="", max_length=120),
+        limit: int = Query(default=60, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return await pipeline.desk.listing(view, search=q.strip(), limit=limit)
+
+    @app.get("/api/conversations/{thread_id}", dependencies=[Depends(require_auth)])
+    async def conversation(thread_id: str) -> dict[str, Any]:
+        try:
+            return await pipeline.desk.detail(thread_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/conversations/{thread_id}/start", dependencies=[Depends(require_auth)])
+    async def start_reply(thread_id: str, body: StartRequest) -> dict[str, Any]:
+        """Writes the reply and reports back. It is sent only after the user approves it."""
+        try:
+            action, missing = await pipeline.desk.draft_for(thread_id, notes=body.notes.strip())
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except AllLLMProvidersExhaustedError:
+            raise HTTPException(status_code=503, detail="No AI service answered. Try again in a minute.")
+        return {"action": dataclasses.asdict(action), "missing": missing}
 
     @app.post("/api/messages/{message_id}/forward", dependencies=[Depends(require_auth)])
     async def forward_message(message_id: str, body: ForwardRequest) -> dict[str, Any]:
@@ -1066,7 +1167,14 @@ def create_api_app(
         return {"items": items, "count": len(items)}
 
     @app.websocket("/api/ws")
-    async def websocket_events(websocket: WebSocket, token: str | None = Query(default=None)) -> None:
+    async def websocket_events(
+        websocket: WebSocket,
+        token: str | None = Query(default=None),
+        ping: float = Query(default=25.0, ge=10, le=600),
+        since: int | None = Query(default=None),
+    ) -> None:
+        """[ping]: seconds of silence before a sign of life; each one wakes a phone's radio.
+        [since]: the last event the phone got, to hear what it missed."""
         auth_header = websocket.headers.get("authorization", "")
         bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
         if not settings.api_auth_token or not (
@@ -1078,11 +1186,14 @@ def create_api_app(
 
         await websocket.accept()
         queue = pipeline.events.subscribe()
+        missed, last_id = (pipeline.events.since(since) if since else []), pipeline.events.last_id
         try:
-            await websocket.send_json({"type": "connected", "version": __version__})
+            await websocket.send_json({"type": "connected", "version": __version__, "id": last_id})
+            for event in missed:
+                await websocket.send_json({**event, "missed": True})
             while True:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    event = await asyncio.wait_for(queue.get(), timeout=ping)
                     await websocket.send_json(event)
                 except asyncio.TimeoutError:
                     await websocket.send_json({"type": "ping"})

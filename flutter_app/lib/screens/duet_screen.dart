@@ -3,32 +3,34 @@ import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../state/app_controller.dart';
-import '../theme/ops_theme.dart';
+import '../widgets/ask_bar.dart';
+import '../widgets/calm.dart';
 import '../widgets/jarvis_orb.dart';
 import '../widgets/jarvis_overlay.dart';
 import '../widgets/phone_setup.dart';
-
-const _easeOut = Cubic(0.23, 1, 0.32, 1);
 
 /// The conversation with Jarvis: two voices on one page. Yours is the blue of the orb, Jarvis's is
 /// plain text at reading size. The orb under the thumb is the one way to talk.
 class DuetScreen extends StatefulWidget {
   final AppController controller;
 
-  const DuetScreen({super.key, required this.controller});
+  /// The words being typed, when another screen can put some there.
+  final TextEditingController? input;
+
+  const DuetScreen({super.key, required this.controller, this.input});
 
   @override
   State<DuetScreen> createState() => _DuetScreenState();
 }
 
 class _DuetScreenState extends State<DuetScreen> {
-  final _inputCtrl = TextEditingController();
+  late final _inputCtrl = widget.input ?? TextEditingController();
 
   AppController get _c => widget.controller;
 
   @override
   void dispose() {
-    _inputCtrl.dispose();
+    if (widget.input == null) _inputCtrl.dispose();
     super.dispose();
   }
 
@@ -102,7 +104,7 @@ class _DuetScreenState extends State<DuetScreen> {
         ),
         if (empty && roomy) _BigOrb(controller: _c),
         _Column(
-          child: _Composer(controller: _c, input: _inputCtrl, onSend: _send, showOrb: !empty || !roomy),
+          child: AskBar(controller: _c, input: _inputCtrl, onSend: _send, showOrb: !empty || !roomy),
         ),
       ],
     );
@@ -181,7 +183,7 @@ class _Arrive extends StatelessWidget {
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: fresh ? 0 : 1, end: 1),
       duration: const Duration(milliseconds: 220),
-      curve: _easeOut,
+      curve: easeOut,
       builder: (context, t, child) => Opacity(
         opacity: t,
         child: Transform.translate(offset: Offset(0, still ? 0 : 8 * (1 - t)), child: child),
@@ -340,7 +342,7 @@ class _Opening extends StatelessWidget {
     final open = c.incidents.where((i) => i.status == 'active').length;
     final parts = [
       if (c.pending.isNotEmpty) n(c.pending.length, 'reply is waiting for your yes', 'replies are waiting for your yes'),
-      if (open > 0) n(open, 'incident is still open', 'incidents are still open'),
+      if (open > 0) n(open, 'problem is still open', 'problems are still open'),
       if (c.commitments.isNotEmpty)
         n(c.commitments.length, 'person is waiting to hear from you', 'people are waiting to hear from you'),
       if (c.followups.isNotEmpty) n(c.followups.length, 'follow-up is due', 'follow-ups are due'),
@@ -362,6 +364,12 @@ class _Opening extends StatelessWidget {
     final theme = Theme.of(context);
     final muted = theme.textTheme.bodySmall!.color!;
     final setup = PhoneSetup.needed(controller);
+    final desk = controller.desk;
+    final mail = desk.drafts.any((d) => !d.isDelayedAck)
+        ? 'Go through my replies'
+        : desk.unwritten.length > 1
+            ? 'Write all my replies'
+            : null;
     final list = ListView(
       padding: const EdgeInsets.fromLTRB(20, 12, 20, _fade),
       children: [
@@ -377,6 +385,7 @@ class _Opening extends StatelessWidget {
             trailing: 'Set up',
             onTap: () => PhoneSetup.show(context, controller),
           ),
+        if (mail != null) _Saying(icon: Icons.mail_outline_rounded, text: mail, onTap: () => onSay(mail)),
         for (final (icon, text) in _sayings)
           // Typing needs the hands, so it isn't offered before they are on
           if (!setup || text != _dictate) _Saying(icon: icon, text: text, onTap: () => onSay(text)),
@@ -491,7 +500,7 @@ class _BigOrbState extends State<_BigOrb> {
               AnimatedScale(
                 scale: _down ? 0.96 : 1,
                 duration: const Duration(milliseconds: 140),
-                curve: _easeOut,
+                curve: easeOut,
                 child: Hero(tag: _hero, child: JarvisOrb(phase: JarvisPhase.idle, size: 108)),
               ),
               Text(
@@ -562,7 +571,7 @@ class _Thinking extends StatelessWidget {
       key: ValueKey(onPhone),
       tween: Tween(begin: 0, end: 1),
       duration: Duration(milliseconds: onPhone ? 500 : 160),
-      curve: onPhone ? const Interval(0.6, 1, curve: _easeOut) : _easeOut,
+      curve: onPhone ? const Interval(0.6, 1, curve: easeOut) : easeOut,
       builder: (context, t, child) => Opacity(opacity: t, child: child),
       child: Padding(
         padding: const EdgeInsets.only(bottom: 24),
@@ -703,16 +712,13 @@ class _Done extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.check_rounded, size: 18, color: _doneColor(context)),
+        Icon(Icons.check_rounded, size: 18, color: goodOf(context)),
         const SizedBox(width: 6),
         Text(text, style: Theme.of(context).textTheme.titleSmall),
       ],
     );
   }
 }
-
-Color _doneColor(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark ? OpsColors.healthy : const Color(0xFF15803D);
 
 IconData _actionIcon(String type) => switch (type) {
       'spotify_play' => Icons.music_note_rounded,
@@ -770,7 +776,7 @@ class _PhoneActionRow extends StatelessWidget {
           if (done)
             Padding(
               padding: const EdgeInsets.only(left: 6),
-              child: Icon(Icons.check_rounded, size: 18, color: _doneColor(context), semanticLabel: 'Done'),
+              child: Icon(Icons.check_rounded, size: 18, color: goodOf(context), semanticLabel: 'Done'),
             ),
           TextButton(
             style: TextButton.styleFrom(
@@ -894,108 +900,6 @@ class _MessageCard extends StatelessWidget {
           const SizedBox(height: 12),
           Text('Say “yes” to send, or “change it to” and the new words.', style: theme.textTheme.bodySmall),
         ],
-      ),
-    );
-  }
-}
-
-// --- Composer -------------------------------------------------------------------------------------
-
-class _Composer extends StatelessWidget {
-  final AppController controller;
-  final TextEditingController input;
-  final ValueChanged<String> onSend;
-
-  /// Off while the large orb is on screen: one voice button at a time.
-  final bool showOrb;
-
-  const _Composer({
-    required this.controller,
-    required this.input,
-    required this.onSend,
-    required this.showOrb,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final waiting = controller.messageToConfirm;
-    final hint = waiting != null && waiting.needsText ? 'Message to ${waiting.to}' : 'Ask or tell Jarvis…';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(18, 3, 4, 3),
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(27),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: TextField(
-                controller: input,
-                minLines: 1,
-                maxLines: 5,
-                style: theme.textTheme.bodyLarge?.copyWith(height: 1.35),
-                textCapitalization: TextCapitalization.sentences,
-                textInputAction: TextInputAction.send,
-                onSubmitted: onSend,
-                decoration: InputDecoration(
-                  hintText: hint,
-                  hintStyle: theme.textTheme.bodyLarge?.copyWith(
-                    height: 1.35,
-                    color: theme.textTheme.bodySmall!.color,
-                  ),
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  filled: false,
-                  contentPadding: const EdgeInsets.symmetric(vertical: 13),
-                ),
-              ),
-            ),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: input,
-              builder: (context, value, _) {
-                final hasText = value.text.trim().isNotEmpty;
-                return SizedBox.square(
-                  dimension: 48,
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 160),
-                    switchInCurve: _easeOut,
-                    transitionBuilder: (child, anim) => FadeTransition(
-                      opacity: anim,
-                      child: ScaleTransition(
-                        scale: Tween<double>(begin: 0.9, end: 1).animate(anim),
-                        child: child,
-                      ),
-                    ),
-                    child: hasText
-                        ? IconButton.filled(
-                            key: const ValueKey('send'),
-                            tooltip: 'Send',
-                            style: IconButton.styleFrom(
-                              backgroundColor: theme.colorScheme.primary,
-                              foregroundColor: theme.colorScheme.onPrimary,
-                              fixedSize: const Size.square(40),
-                            ),
-                            onPressed: () => onSend(input.text),
-                            icon: const Icon(Icons.arrow_upward_rounded, size: 20),
-                          )
-                        : showOrb
-                            ? JarvisVoiceButton(
-                                key: const ValueKey('jarvis'),
-                                controller: controller,
-                                heroTag: 'jarvis-orb-duet',
-                              )
-                            : const SizedBox.shrink(),
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
       ),
     );
   }

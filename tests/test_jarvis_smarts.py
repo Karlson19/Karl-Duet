@@ -51,7 +51,7 @@ NOW = datetime(2026, 12, 16, 16, 45, tzinfo=ZoneInfo("Africa/Accra"))  # a Wedne
         "get me the weather",
         "get me the price of gold",
         "phone battery is low",
-        "open the last email from Eric",
+        "open the last email from Ama",
         "call off the meeting",
         "take me to my inbox",
         "order the alerts by severity",
@@ -79,8 +79,8 @@ def test_alarm_android_cannot_set_is_refused_honestly() -> None:
 
 
 def test_llm_suggested_call_never_dials_and_needs_a_name_from_the_chat() -> None:
-    suggested = {"type": "call_dial", "contact": "Eric", "number": "+233200000000", "direct": True}
-    clean = sanitize_llm_device_action(suggested, message="call Eric", history=[])
+    suggested = {"type": "call_dial", "contact": "Ama", "number": "+233200000000", "direct": True}
+    clean = sanitize_llm_device_action(suggested, message="call Ama", history=[])
     assert clean is not None
     assert clean["direct"] is False
     assert not clean.get("number")  # the number came from nowhere the user could see
@@ -261,7 +261,7 @@ async def test_chat_prefers_the_smarter_model_with_low_effort(monkeypatch: pytes
 
 
 def test_malformed_device_action_does_not_lose_the_answer() -> None:
-    assert AgentChatResult.model_validate({"answer": "hi", "device_action": "call Eric"}).device_action is None
+    assert AgentChatResult.model_validate({"answer": "hi", "device_action": "call Ama"}).device_action is None
 
 
 # --- Hearing: names speech recognition should expect -------------------------------------------

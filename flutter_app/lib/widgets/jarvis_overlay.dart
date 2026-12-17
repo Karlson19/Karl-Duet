@@ -830,60 +830,6 @@ class JarvisOrbGlyph extends StatelessWidget {
   }
 }
 
-/// Full-width entry to Jarvis, for the Radar's Shift Autopilot panel.
-class JarvisLaunchTile extends StatelessWidget {
-  final AppController controller;
-  final bool briefing;
-  final String title;
-  final String subtitle;
-  final Object heroTag;
-
-  const JarvisLaunchTile({
-    super.key,
-    required this.controller,
-    this.briefing = true,
-    this.title = 'Talk to Jarvis',
-    this.subtitle = 'Speaks your brief, then listens',
-    this.heroTag = 'jarvis-orb-launch-tile',
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Semantics(
-      button: true,
-      label: '$title. $subtitle',
-      excludeSemantics: true,
-      child: InkWell(
-        key: const ValueKey('jarvis-launch-tile'),
-        borderRadius: BorderRadius.circular(10),
-        onTap: () => showJarvisOverlay(context, controller, briefing: briefing, heroTag: heroTag),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(
-            children: [
-              JarvisOrbGlyph(size: 44, heroTag: heroTag),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 2),
-                    Text(subtitle, style: theme.textTheme.bodySmall),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Icon(Icons.chevron_right_rounded, size: 22, color: theme.textTheme.bodySmall?.color),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// Compact round button that opens Jarvis straight into listening, for the
 /// Duet composer.
 class JarvisVoiceButton extends StatelessWidget {

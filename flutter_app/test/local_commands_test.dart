@@ -12,14 +12,17 @@ String dictated(List<String> phrases) {
   final session = DictationSession();
   var field = '';
   for (final phrase in phrases) {
-    for (final step in session.handle(phrase)) {
+    // "Send it to Eric" could be an order; here the assistant always decides it is writing
+    final steps = [
+      for (final step in session.handle(phrase)) ...(step is UnsureStep ? session.write(step.phrase) : [step]),
+    ];
+    for (final step in steps) {
       switch (step) {
         case TypeStep(:final text):
           field += text;
         case EraseStep(:final count):
           field = field.substring(0, field.length - count);
-        case InsertHeldStep():
-        case StopStep():
+        default:
       }
     }
   }
@@ -226,8 +229,85 @@ void main() {
       expect(steps.last, isA<StopStep>());
     });
 
-    test('"stop the server" is text, not a command', () {
-      expect(dictated(['stop the server first']), 'Stop the server first');
+    test('taking things back', () {
+      expect(dictated(['one', 'two three', 'delete the last word']), 'One two');
+      expect(dictated(['one', 'two', 'delete everything']), '');
+      expect(dictated(['one', 'two', 'delete everything', 'undo']), 'One two');
+    });
+
+    test('a rewrite touches only what differs', () {
+      final session = DictationSession()..handle('we meet the supplier on Thursday at noon');
+      final steps = session.rewrite('We meet the supplier on Friday at noon');
+      expect((steps[0] as EraseStep).count, 'Thursday at noon'.length);
+      expect((steps[1] as TypeStep).text, 'Friday at noon');
+      expect(session.text, 'We meet the supplier on Friday at noon');
+    });
+  });
+
+  group('orders while dictating', () {
+    DictationStep only(String said) => (DictationSession()..handle('some words')).handle(said).single;
+
+    test('a title', () {
+      for (final said in [
+        'give it a title supplier meeting',
+        'Okay, now give it the title supplier meeting.',
+        'title it supplier meeting',
+        'call this note supplier meeting',
+        'set the title to supplier meeting',
+        'Jarvis, give it a title supplier meeting',
+      ]) {
+        expect((only(said) as TitleStep).title, 'Supplier meeting', reason: said);
+      }
+    });
+
+    test('without the assistant, "give it a title" still makes one instead of being typed', () {
+      final session = DictationSession()..handle('we are meeting the supplier on Thursday and then lunch');
+      for (final said in ['give it a title', 'add a title', 'put a title on it', 'give the note a good title']) {
+        expect((session.alone(said).single as TitleStep).title, 'We are meeting the supplier', reason: said);
+      }
+      expect(DictationSession().alone('give it a title'), isEmpty);
+      expect(session.alone('tell Ama to close the account').single, isA<TypeStep>());
+    });
+
+    test('closing', () {
+      for (final said in [
+        'close it', 'Close it.', 'okay you can close it now', 'save and close', 'save it', 'close the note',
+        'Hey Jarvis, close it', "I'm done, close it", 'save it and close it', 'please close the app', //
+      ]) {
+        expect(only(said), isA<CloseStep>(), reason: said);
+      }
+    });
+
+    test('reading back', () {
+      for (final said in ['read it back to me', 'read it', 'what do I have so far', 'read that back']) {
+        expect(only(said), isA<ReadStep>(), reason: said);
+      }
+    });
+
+    test('what could be either is never typed or obeyed blindly', () {
+      for (final said in [
+        'give it a title', // which one? the assistant writes it from the page
+        'give it a title Monday plan and close it',
+        'make it shorter',
+        'change Kofi to Ama',
+        'no I meant Friday',
+        'send this to Ama on WhatsApp',
+        'tell Ama to close the account before Friday',
+        'Jarvis what is the weather',
+      ]) {
+        expect(only(said), isA<UnsureStep>(), reason: said);
+      }
+    });
+
+    test('plain talk is typed at once, without waiting for the assistant', () {
+      for (final said in [
+        'we are meeting the supplier on Thursday',
+        'bring the invoices and the old contract',
+        'Kofi will handle the transport',
+        'the weather in Kumasi was hot and the road was long so we slept early and nobody asked us to stop there or anywhere near the old town we passed',
+      ]) {
+        expect(only(said), isA<TypeStep>(), reason: said);
+      }
     });
   });
 }

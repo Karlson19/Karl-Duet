@@ -803,7 +803,7 @@ _MEDIA_COMMANDS = {"pause", "play", "play_pause", "next", "previous", "volume_up
 
 
 def sanitize_llm_device_action(
-    action: Any, *, message: str, history: list[dict[str, str]] | None = None
+    action: Any, *, message: str, history: list[dict[str, str]] | None = None, can_operate: bool = False
 ) -> dict[str, Any] | None:
     """Return a safe copy of an LLM-emitted device_action, or None if it can't be trusted."""
     if not isinstance(action, dict):
@@ -825,6 +825,13 @@ def sanitize_llm_device_action(
         return {"type": kind, **fields, "label": str(action.get("label") or "Karl Duet")[:60]} if ok else None
     if kind == "flashlight":
         return {"type": kind, "on": action["on"]} if isinstance(action.get("on"), bool) else None
+    if kind == "do_on_phone":
+        # The task is always the user's own words. The model only says "this needs the screen", so nothing
+        # it read in an email can become something the phone goes and does.
+        if not can_operate:
+            return None
+        earlier = [str(t.get("text") or "").strip() for t in (history or []) if t.get("role") == "user"][-3:]
+        return {"type": kind, "goal": message.strip()[:600], "earlier": [e[:300] for e in earlier if e]}
     if kind not in _LLM_ACTION_FIELDS:
         return None
 

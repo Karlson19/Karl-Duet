@@ -1,4 +1,3 @@
-import 'package:emailbot_app/screens/command_center_screen.dart';
 import 'package:emailbot_app/state/app_controller.dart';
 import 'package:emailbot_app/theme/ops_theme.dart';
 import 'package:emailbot_app/widgets/jarvis_orb.dart';
@@ -367,28 +366,6 @@ void main() {
       await _frames(tester, 400);
       expect(find.byType(JarvisOverlay), findsOneWidget);
       expect(tester.getTopLeft(find.text('Ready')).dy, lessThan(60));
-    });
-
-    testWidgets('Radar launch tile opens the overlay', (tester) async {
-      final c = _controller();
-      _useScreen(tester, const Size(375, 812));
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: OpsTheme.dark(),
-          home: Scaffold(
-            body: CommandCenterScreen(controller: c, onNavigate: (_, {feedFilter}) {}),
-          ),
-        ),
-      );
-      await _frames(tester, 300);
-
-      await tester.tap(find.byKey(const ValueKey('jarvis-launch-tile')));
-      await _frames(tester, 600);
-      expect(find.byType(JarvisOverlay), findsOneWidget);
-
-      await tester.tap(find.text('Done'));
-      await _frames(tester, 400);
-      expect(find.byType(JarvisOverlay), findsNothing);
     });
   });
 

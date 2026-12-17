@@ -1,18 +1,25 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../state/app_controller.dart';
-import '../theme/ops_theme.dart';
-import '../widgets/motion_widgets.dart';
-import '../widgets/ops_widgets.dart';
-import 'command_center_screen.dart';
+import '../widgets/calm.dart';
+import '../widgets/jarvis_orb.dart';
+import '../widgets/jarvis_overlay.dart';
+import 'alerts_screen.dart';
+import 'conversation_screen.dart';
 import 'duet_screen.dart';
-import 'feed_screen.dart';
-import 'queue_screen.dart';
-import 'rules_studio_screen.dart';
-import 'system_screen.dart';
-import 'war_room_screen.dart';
+import 'machine_mail_page.dart';
+import 'mail_page.dart';
+import 'mail_screen.dart';
+import 'more_screen.dart';
+import 'settings_pages.dart';
+import 'today_screen.dart';
 
+enum _Tab { today, mail, jarvis, alerts, more }
+
+/// Five places, with Jarvis in the middle under the thumb.
 class ShellScreen extends StatefulWidget {
   final AppController controller;
 
@@ -23,447 +30,245 @@ class ShellScreen extends StatefulWidget {
 }
 
 class _ShellScreenState extends State<ShellScreen> {
-  // 0: Radar, 1: War-Room, 2: Duet, 3: Feed, 4: Queue, 5: Rules, 6: System
-  int _tabIndex = 0;
-  String? _feedFilter;
+  _Tab _tab = _Tab.today;
 
-  void _navigate(int index, {String? feedFilter}) {
-    HapticFeedback.selectionClick();
-    setState(() {
-      _tabIndex = index;
-      if (feedFilter != null) _feedFilter = feedFilter;
-    });
+  /// Screens already visited. They keep their place while another one is open.
+  final Map<_Tab, Widget> _pages = {};
+  final _toJarvis = TextEditingController();
+  Timer? _hideNews;
+  String? _news;
+
+  AppController get _c => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _c.addListener(_watchNews);
+    _c.opening.addListener(_openTapped);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openTapped());
   }
 
   @override
-  Widget build(BuildContext context) {
-    final c = widget.controller;
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final borderCol = isDark ? OpsColors.borderDark : OpsColors.borderLight;
+  void dispose() {
+    _c.removeListener(_watchNews);
+    _c.opening.removeListener(_openTapped);
+    _hideNews?.cancel();
+    _toJarvis.dispose();
+    super.dispose();
+  }
 
-    if (!c.initialized) {
-      return const Scaffold(body: Center(child: AgentOrb(mood: AgentMood.thinking, size: 56)));
+  /// News shows for a few seconds and leaves by itself: the same thing is on Today.
+  void _watchNews() {
+    if (_c.liveEventBanner == _news) return;
+    _news = _c.liveEventBanner;
+    _hideNews?.cancel();
+    if (_news != null) _hideNews = Timer(const Duration(seconds: 8), _c.clearBanner);
+  }
+
+  void _openTapped() {
+    final about = _c.opening.value;
+    if (about == null || !mounted || !_c.initialized) return;
+    _c.opening.value = null;
+    _home(_Tab.today);
+    final thread = RegExp(r'thread:([^|]+)').firstMatch(about)?.group(1);
+    final message = RegExp(r'msg:([^|]+)').firstMatch(about)?.group(1);
+    if (thread != null) {
+      ConversationScreen.open(context, _c, threadId: thread, subject: '', onAsk: _ask);
+    } else if (message != null) {
+      _go(_Tab.alerts);
+      if (!message.startsWith('mon_')) {
+        MailPage.open(context, _c, message, urgent: true);
+      }
     }
+  }
 
-    if (!c.isConfigured) {
-      return Scaffold(
-        appBar: AppBar(
-          title: const Text('Karl Duet — Connect'),
-          bottom: PreferredSize(
-            preferredSize: const Size.fromHeight(1),
-            child: Container(height: 1, color: borderCol),
-          ),
-        ),
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 540),
-            child: SystemScreen(controller: c),
-          ),
-        ),
-      );
+  void _go(_Tab tab) {
+    if (tab == _tab) return;
+    HapticFeedback.selectionClick();
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _tab = tab);
+    if (tab == _Tab.alerts || tab == _Tab.more) _c.loadRest();
+  }
+
+  /// Back to the five screens from wherever a page was opened.
+  void _home(_Tab tab) {
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    _go(tab);
+  }
+
+  /// Puts words in front of Jarvis, to be finished by the user.
+  void _ask(String words) {
+    _home(_Tab.jarvis);
+    _toJarvis.value = TextEditingValue(text: words, selection: TextSelection.collapsed(offset: words.length));
+  }
+
+  /// Says it to Jarvis at once.
+  Future<void> _tell(String words) async {
+    _home(_Tab.jarvis);
+    if (await _c.sendChatMessage(words) == null && mounted) {
+      _toJarvis.text = words; // still busy with the last question: give the words back
+      say(context, 'Still answering your last question.');
     }
+  }
 
-    final badgeCount = c.urgentBadgeCount;
-    final activeIncidents = c.incidents.where((i) => i.status == 'active').length;
-    final hasUrgentCountdown = c.pending.any((p) => p.isDelayedAck);
-    final titles = const [
-      'Karl Duet',
-      'War-Room',
-      'Duet',
-      'Feed',
-      'Queue',
-      'Rules Studio',
-      'System',
-    ];
+  Widget _page(_Tab tab) => switch (tab) {
+        _Tab.today => TodayScreen(
+            controller: _c,
+            onTell: _tell,
+            onAsk: _ask,
+            onMail: () => _home(_Tab.mail),
+            onAlerts: () => _home(_Tab.alerts),
+            onConnections: () => ConnectionsPage.open(context, _c),
+          ),
+        _Tab.mail => MailScreen(controller: _c, onAsk: _ask, onMachineMail: () => MachineMailPage.open(context, _c)),
+        _Tab.jarvis => DuetScreen(controller: _c, input: _toJarvis),
+        _Tab.alerts => AlertsScreen(controller: _c, onMachineMail: () => MachineMailPage.open(context, _c)),
+        _Tab.more => MoreScreen(controller: _c),
+      };
 
-    final pages = [
-      CommandCenterScreen(controller: c, onNavigate: _navigate),
-      WarRoomScreen(controller: c),
-      DuetScreen(controller: c),
-      FeedScreen(controller: c, initialFilter: _feedFilter),
-      QueueScreen(controller: c),
-      RulesStudioScreen(controller: c),
-      SystemScreen(controller: c),
-    ];
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isDesktop = constraints.maxWidth >= 840;
-        final isExtended = constraints.maxWidth >= 1140;
-
-        final bodyContent = Column(
-          children: [
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              child: c.liveEventBanner != null
-                  ? Container(
-                      key: ValueKey(c.liveEventBanner),
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: (hasUrgentCountdown ? OpsColors.actNow : OpsColors.accent)
-                            .withValues(alpha: 0.12),
-                        border: Border(bottom: BorderSide(color: borderCol)),
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: hasUrgentCountdown ? OpsColors.actNow : OpsColors.accent,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 9),
-                          Expanded(
-                            child: Text(
-                              c.liveEventBanner!,
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          InkWell(
-                            onTap: c.clearBanner,
-                            child: const Padding(
-                              padding: EdgeInsets.all(4),
-                              child: Icon(Icons.close_rounded, size: 15),
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : const SizedBox.shrink(),
-            ),
-            Expanded(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 180),
-                child: KeyedSubtree(
-                  key: ValueKey(_tabIndex),
-                  child: pages[_tabIndex],
-                ),
-              ),
-            ),
-          ],
-        );
-
-        if (isDesktop) {
-          return Scaffold(
-            body: AuroraMeshBackground(
-              urgentGlow: hasUrgentCountdown,
-              child: Row(
-                children: [
-                  Container(
-                    width: isExtended ? 210 : 72,
-                    decoration: BoxDecoration(
-                      color: isDark ? OpsColors.surfaceDark : OpsColors.surfaceLight,
-                      border: Border(right: BorderSide(color: borderCol)),
-                    ),
-                    child: Column(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 20, 16, 20),
-                          child: Row(
-                            mainAxisAlignment:
-                                isExtended ? MainAxisAlignment.start : MainAxisAlignment.center,
-                            children: [
-                              AgentOrb(
-                                mood: hasUrgentCountdown
-                                    ? AgentMood.urgent
-                                    : (c.isChatThinking || c.isPolling
-                                        ? AgentMood.thinking
-                                        : AgentMood.calm),
-                                size: 30,
-                              ),
-                              if (isExtended) ...[
-                                const SizedBox(width: 10),
-                                const Text(
-                                  'Karl Duet',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 15.5,
-                                    letterSpacing: -0.4,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                        const Divider(height: 1),
-                        const SizedBox(height: 8),
-                        Expanded(
-                          child: ListView(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            children: [
-                              _RailItem(
-                                icon: Icons.grid_view_rounded,
-                                label: 'Radar',
-                                selected: _tabIndex == 0,
-                                extended: isExtended,
-                                onTap: () => _navigate(0),
-                              ),
-                              _RailItem(
-                                icon: Icons.radar_rounded,
-                                label: 'War-Room',
-                                badge: activeIncidents,
-                                selected: _tabIndex == 1,
-                                extended: isExtended,
-                                onTap: () => _navigate(1),
-                              ),
-                              _RailItem(
-                                icon: Icons.auto_awesome_rounded,
-                                label: 'Duet AI',
-                                selected: _tabIndex == 2,
-                                extended: isExtended,
-                                onTap: () => _navigate(2),
-                              ),
-                              _RailItem(
-                                icon: Icons.inbox_rounded,
-                                label: 'Feed',
-                                selected: _tabIndex == 3,
-                                extended: isExtended,
-                                onTap: () => _navigate(3),
-                              ),
-                              _RailItem(
-                                icon: Icons.bolt_rounded,
-                                label: 'Queue',
-                                badge: badgeCount,
-                                selected: _tabIndex == 4,
-                                extended: isExtended,
-                                onTap: () => _navigate(4),
-                              ),
-                              const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 8),
-                                child: Divider(height: 1),
-                              ),
-                              _RailItem(
-                                icon: Icons.tune_rounded,
-                                label: 'Rules',
-                                selected: _tabIndex == 5,
-                                extended: isExtended,
-                                onTap: () => _navigate(5),
-                              ),
-                              _RailItem(
-                                icon: Icons.settings_outlined,
-                                label: 'System',
-                                selected: _tabIndex == 6,
-                                extended: isExtended,
-                                onTap: () => _navigate(6),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: IconButton(
-                            tooltip: 'Refresh all',
-                            icon: c.isLoading
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(strokeWidth: 1.8),
-                                  )
-                                : const Icon(Icons.refresh_rounded, size: 19),
-                            onPressed: () => c.refreshAll(),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      children: [
-                        Container(
-                          height: 54,
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          decoration: BoxDecoration(
-                            color: theme.scaffoldBackgroundColor,
-                            border: Border(bottom: BorderSide(color: borderCol)),
-                          ),
-                          child: Row(
-                            children: [
-                              Text(titles[_tabIndex], style: theme.textTheme.titleLarge),
-                              const Spacer(),
-                              LivePulseDot(connected: c.wsConnected),
-                              const SizedBox(width: 7),
-                              Text(
-                                c.wsConnected ? 'LIVE' : 'SYNC',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.9,
-                                  color: c.wsConnected ? OpsColors.healthy : OpsColors.watch,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Expanded(child: bodyContent),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([_c, _c.desk]),
+        builder: (context, _) {
+          if (!_c.initialized) {
+            return const Scaffold(body: Center(child: JarvisOrb(phase: JarvisPhase.thinking, size: 120)));
+          }
+          if (!_c.isConfigured) return _FirstRun(controller: _c);
+          return PopScope(
+            canPop: _tab == _Tab.today,
+            onPopInvokedWithResult: (gone, _) => gone ? null : _go(_Tab.today),
+            child: LayoutBuilder(builder: (context, box) => _frame(context, box.maxWidth)),
           );
-        }
+        },
+      );
 
-        // Mobile Layout — Clean Swiss Header + Bespoke Matte Docked Bottom Bar
-        return Scaffold(
-          appBar: AppBar(
-            toolbarHeight: 54,
-            title: Row(
-              children: [
-                AgentOrb(
-                  mood: hasUrgentCountdown
-                      ? AgentMood.urgent
-                      : (c.isChatThinking || c.isPolling ? AgentMood.thinking : AgentMood.calm),
-                  size: 26,
-                ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    titles[_tabIndex],
-                    overflow: TextOverflow.ellipsis,
+  Widget _frame(BuildContext context, double width) {
+    final scheme = Theme.of(context).colorScheme;
+    _pages[_tab] = _page(_tab); // the others keep what they had and cost nothing
+    final body = SafeArea(
+      bottom: false,
+      child: Stack(
+        children: [
+          Column(
+            children: [
+              // Today and Mail say it by themselves while they have nothing to show yet
+              if (_c.desk.today != null || (_tab != _Tab.today && _tab != _Tab.mail)) const LostNotice(),
+              if (_c.workingOn != null)
+                Measure(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: pageMargin),
+                    child: WorkingLine(text: _c.workingOn!, action: 'Stop', onAction: _c.stopWorking),
                   ),
                 ),
-              ],
-            ),
-            actions: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                margin: const EdgeInsets.only(right: 4),
-                decoration: BoxDecoration(
-                  color: isDark ? OpsColors.surfaceDark : OpsColors.surfaceLight,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: borderCol),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+              Expanded(
+                child: IndexedStack(
+                  index: _tab.index,
                   children: [
-                    LivePulseDot(connected: c.wsConnected),
-                    const SizedBox(width: 5),
-                    Text(
-                      c.wsConnected ? 'LIVE' : 'SYNC',
-                      style: TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.7,
-                        color: c.wsConnected ? OpsColors.healthy : OpsColors.watch,
+                    for (final t in _Tab.values)
+                      HeroMode(
+                        enabled: t == _tab,
+                        child: TickerMode(enabled: t == _tab, child: _pages[t] ?? const SizedBox.shrink()),
                       ),
-                    ),
                   ],
                 ),
               ),
-              IconButton(
-                tooltip: 'Rules & VIP Studio',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  Icons.tune_rounded,
-                  size: 20,
-                  color: _tabIndex == 5 ? OpsColors.accent : null,
-                ),
-                onPressed: () => _navigate(5),
-              ),
-              IconButton(
-                tooltip: 'System & Settings',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  Icons.settings_outlined,
-                  size: 20,
-                  color: _tabIndex == 6 ? OpsColors.accent : null,
-                ),
-                onPressed: () => _navigate(6),
-              ),
-              const SizedBox(width: 4),
             ],
-            bottom: PreferredSize(
-              preferredSize: const Size.fromHeight(1),
-              child: Container(height: 1, color: borderCol),
-            ),
           ),
-          body: AuroraMeshBackground(
-            urgentGlow: hasUrgentCountdown,
-            child: bodyContent,
+          Positioned(
+            top: 8,
+            left: 14,
+            right: 14,
+            child: _News(text: _c.liveEventBanner, onOpen: () => _home(_Tab.today), onClose: _c.clearBanner),
           ),
-          bottomNavigationBar: _EditorialBottomBar(
-            selectedIndex: _tabIndex,
-            activeIncidents: activeIncidents,
-            queueCount: badgeCount,
-            onSelect: (i) => _navigate(i),
-          ),
-        );
-      },
+        ],
+      ),
     );
-  }
-}
 
-class _RailItem extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool selected;
-  final bool extended;
-  final int badge;
-  final VoidCallback onTap;
+    Widget counted(IconData icon, int n) => Badge(
+          isLabelVisible: n > 0,
+          backgroundColor: scheme.primary,
+          textColor: scheme.onPrimary,
+          label: Text(n > 99 ? '99+' : '$n'),
+          child: Icon(icon),
+        );
+    // The orb stays itself, in colour: it is the one thing here you can talk to
+    const orb = SizedBox.square(dimension: 24, child: OverflowBox(maxWidth: 38, maxHeight: 38, child: JarvisOrbGlyph(size: 38)));
+    final places = [
+      ('Today', const Icon(Icons.wb_sunny_outlined), const Icon(Icons.wb_sunny_rounded)),
+      ('Mail', counted(Icons.mail_outline_rounded, _c.mailBadge), counted(Icons.mail_rounded, _c.mailBadge)),
+      ('Jarvis', orb, orb),
+      (
+        'Alerts',
+        counted(Icons.notifications_none_rounded, _c.alertBadge),
+        counted(Icons.notifications_rounded, _c.alertBadge)
+      ),
+      ('More', const Icon(Icons.menu_rounded), const Icon(Icons.menu_rounded)),
+    ];
 
-  const _RailItem({
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.extended,
-    this.badge = 0,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final activeBg = isDark ? OpsColors.surfaceElevatedDark : OpsColors.surfaceElevatedLight;
-    final ink = selected
-        ? (isDark ? OpsColors.inkDark : OpsColors.inkLight)
-        : (isDark ? OpsColors.inkMutedDark : OpsColors.inkMutedLight);
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(9),
-        onTap: onTap,
-        child: Container(
-          padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 0, vertical: 10),
-          decoration: BoxDecoration(
-            color: selected ? activeBg : Colors.transparent,
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Row(
-            mainAxisAlignment: extended ? MainAxisAlignment.start : MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 19, color: selected ? OpsColors.accent : ink),
-              if (extended) ...[
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: ink,
-                    ),
-                  ),
-                ),
-                if (badge > 0)
-                  Text(
-                    '$badge',
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: OpsColors.accent,
-                    ),
+    if (width >= 840) {
+      final label = Theme.of(context).textTheme.labelMedium;
+      return Scaffold(
+        body: Row(
+          children: [
+            NavigationRail(
+              backgroundColor: scheme.surface,
+              indicatorColor: scheme.surfaceContainerHighest,
+              selectedIconTheme: IconThemeData(color: scheme.onSurface),
+              unselectedIconTheme: IconThemeData(color: mutedOf(context)),
+              selectedLabelTextStyle: label?.copyWith(fontSize: 14, color: scheme.onSurface),
+              unselectedLabelTextStyle: label?.copyWith(fontSize: 14),
+              extended: width >= 1140,
+              minExtendedWidth: 200,
+              labelType: width >= 1140 ? NavigationRailLabelType.none : NavigationRailLabelType.all,
+              selectedIndex: _tab.index,
+              onDestinationSelected: (i) => _go(_Tab.values[i]),
+              destinations: [
+                for (final (name, icon, picked) in places)
+                  NavigationRailDestination(
+                    icon: icon,
+                    selectedIcon: picked,
+                    label: Text(name),
+                    padding: const EdgeInsets.symmetric(vertical: 4),
                   ),
               ],
+            ),
+            VerticalDivider(width: 1, thickness: 1, color: scheme.outline),
+            Expanded(child: body),
+          ],
+        ),
+      );
+    }
+    return Scaffold(
+      body: body,
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(border: Border(top: BorderSide(color: scheme.outline))),
+        child: NavigationBarTheme(
+          data: NavigationBarThemeData(
+            iconTheme: WidgetStateProperty.resolveWith(
+              (s) => IconThemeData(
+                size: 24,
+                color: s.contains(WidgetState.selected) ? scheme.onSurface : mutedOf(context),
+              ),
+            ),
+            labelTextStyle: WidgetStateProperty.resolveWith(
+              (s) => TextStyle(
+                fontSize: 12,
+                fontWeight: s.contains(WidgetState.selected) ? FontWeight.w600 : FontWeight.w500,
+                color: s.contains(WidgetState.selected) ? scheme.onSurface : mutedOf(context),
+              ),
+            ),
+          ),
+          child: NavigationBar(
+            height: 68,
+            elevation: 0,
+            backgroundColor: scheme.surface,
+            surfaceTintColor: Colors.transparent,
+            indicatorColor: scheme.surfaceContainerHighest,
+            selectedIndex: _tab.index,
+            onDestinationSelected: (i) => _go(_Tab.values[i]),
+            destinations: [
+              for (final (name, icon, picked) in places)
+                NavigationDestination(icon: icon, selectedIcon: picked, label: name),
             ],
           ),
         ),
@@ -472,115 +277,111 @@ class _RailItem extends StatelessWidget {
   }
 }
 
-class _EditorialBottomBar extends StatelessWidget {
-  final int selectedIndex;
-  final int activeIncidents;
-  final int queueCount;
-  final ValueChanged<int> onSelect;
+/// Something just happened. Lies over the page, so nothing underneath moves.
+class _News extends StatelessWidget {
+  final String? text;
+  final VoidCallback onOpen;
+  final VoidCallback onClose;
 
-  const _EditorialBottomBar({
-    required this.selectedIndex,
-    required this.activeIncidents,
-    required this.queueCount,
-    required this.onSelect,
-  });
+  const _News({required this.text, required this.onOpen, required this.onClose});
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isDark ? OpsColors.surfaceDark : OpsColors.surfaceLight;
-    final border = isDark ? OpsColors.borderDark : OpsColors.borderLight;
-    final muted = isDark ? OpsColors.inkMutedDark : OpsColors.inkMutedLight;
-
-    final tabs = [
-      (0, Icons.grid_view_rounded, 'Radar', 0),
-      (1, Icons.radar_rounded, 'War-Room', activeIncidents),
-      (2, Icons.auto_awesome_rounded, 'Duet', 0),
-      (3, Icons.inbox_rounded, 'Feed', 0),
-      (4, Icons.bolt_rounded, 'Queue', queueCount),
-    ];
-
-    return Container(
-      decoration: BoxDecoration(
-        color: bg,
-        border: Border(top: BorderSide(color: border, width: 1)),
+    final theme = Theme.of(context);
+    final still = MediaQuery.disableAnimationsOf(context);
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 220),
+      reverseDuration: const Duration(milliseconds: 150),
+      switchInCurve: easeOut,
+      transitionBuilder: (child, anim) => FadeTransition(
+        opacity: anim,
+        child: still
+            ? child
+            : AnimatedBuilder(
+                animation: anim,
+                builder: (_, child) => Transform.translate(offset: Offset(0, -8 * (1 - anim.value)), child: child),
+                child: child,
+              ),
       ),
-      child: SafeArea(
-        top: false,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 58),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                for (final (idx, icon, label, badge) in tabs)
-                  Expanded(
-                    child: InkWell(
-                      onTap: () => onSelect(idx),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.center,
+      child: text == null || text!.trim().isEmpty
+          ? const SizedBox.shrink()
+          : Measure(
+              key: ValueKey(text),
+              child: Semantics(
+                liveRegion: true,
+                child: Material(
+                  color: theme.colorScheme.inverseSurface,
+                  borderRadius: BorderRadius.circular(14),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () {
+                      onClose();
+                      onOpen();
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
+                      child: Row(
                         children: [
-                          AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
-                            width: selectedIndex == idx ? 20 : 0,
-                            height: 2,
-                            margin: const EdgeInsets.only(bottom: 5),
-                            decoration: BoxDecoration(
-                              color: OpsColors.accent,
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                          ),
-                          Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Icon(
-                                icon,
-                                size: 20,
-                                color: selectedIndex == idx ? OpsColors.accent : muted,
+                          Expanded(
+                            child: Text(
+                              text!,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: theme.colorScheme.onInverseSurface,
+                                height: 1.35,
                               ),
-                              if (badge > 0)
-                                Positioned(
-                                  right: -8,
-                                  top: -5,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                    decoration: BoxDecoration(
-                                      color: idx == 1 ? OpsColors.actNow : OpsColors.accent,
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(
-                                      '$badge',
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontFamily: 'monospace',
-                                        fontSize: 9,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: selectedIndex == idx ? FontWeight.w700 : FontWeight.w500,
-                              color: selectedIndex == idx
-                                  ? (isDark ? OpsColors.inkDark : OpsColors.inkLight)
-                                  : muted,
-                              letterSpacing: 0.1,
                             ),
+                          ),
+                          IconButton(
+                            tooltip: 'Close',
+                            onPressed: onClose,
+                            icon: Icon(Icons.close_rounded, size: 20, color: theme.colorScheme.onInverseSurface),
                           ),
                         ],
                       ),
                     ),
                   ),
-              ],
+                ),
+              ),
+            ),
+    );
+  }
+}
+
+class _FirstRun extends StatelessWidget {
+  final AppController controller;
+
+  const _FirstRun({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: JarvisOrb(phase: JarvisPhase.idle, size: 96),
+                  ),
+                  const SizedBox(height: 20),
+                  Text('Connect to your server', style: theme.textTheme.headlineMedium),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Your mail stays there. This phone only needs the address and the key.',
+                    style: theme.textTheme.bodyLarge?.copyWith(color: mutedOf(context), height: 1.45),
+                  ),
+                  const SizedBox(height: 24),
+                  ServerForm(controller: controller),
+                ],
+              ),
             ),
           ),
         ),

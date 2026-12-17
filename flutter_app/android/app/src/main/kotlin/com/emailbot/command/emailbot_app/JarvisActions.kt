@@ -371,6 +371,10 @@ class JarvisActions(base: Context, private val host: Host) : ContextWrapper(base
         }
     }
 
+    fun installedApps(): List<String> =
+        packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(packageManager).toString() }.distinct().sorted()
+
     /** Opens a notes app on a blank note, ready to type into. */
     private fun openNewNote(app: String): Map<String, Any> {
         val opened = execute(mapOf("type" to "open_app", "app" to app))

@@ -72,8 +72,9 @@ class PhoneSetup extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              'Jarvis looks at the screen only when you ask for something there. Notifications it reads to '
-              'you are never sent to the server or the AI.',
+              'Jarvis looks at the screen only when you ask for something there. While it does a job for you '
+              'inside an app, the words on that screen go to your own server and its AI, to choose the next tap. '
+              'Notifications it reads to you are never sent anywhere.',
               style: theme.textTheme.bodySmall,
             ),
             if (has['hands'] != true)

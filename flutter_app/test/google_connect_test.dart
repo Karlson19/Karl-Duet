@@ -21,6 +21,8 @@ Future<int> browserHits(String redirectUri, Map<String, String> query) async {
 }
 
 void main() {
+  setUpAll(() => HttpOverrides.global = null);
+
   test('phone catches Google\'s reply on loopback and hands the code to the server', () async {
     final server = FakeServer();
     final statuses = <int>[];

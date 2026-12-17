@@ -68,6 +68,8 @@ def resolve_safe_reply_recipient(msg: EmailMessage) -> str:
     Uses Reply-To only if it belongs to the exact same domain as From, preventing
     cross-domain Reply-To exfiltration.
     """
+    if msg.author_email:  # posted through a group: answer the person, not the group's address
+        return msg.author_email
     from_email = msg.from_email.strip().lower()
     reply_to = msg.reply_to_email.strip().lower()
     if reply_to and "@" in reply_to and "@" in from_email:

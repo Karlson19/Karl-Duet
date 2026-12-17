@@ -23,6 +23,16 @@ URL="${EMAILBOT_URL:-http://127.0.0.1:${PORT}}"
 
 cd "$ROOT_DIR/flutter_app"
 
+# The engine behind Jarvis's natural voice (sherpa-onnx, Apache-2.0). Too big for git, pinned by checksum.
+ENGINE="android/app/libs/sherpa-onnx-2.0.4.aar"
+ENGINE_SHA="1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc"
+if [[ "$TARGET" == "apk" || "$TARGET" == "android" ]] && ! echo "$ENGINE_SHA  $ENGINE" | sha256sum -c --status 2>/dev/null; then
+  echo "Fetching the voice engine (58 MB)..."
+  mkdir -p "$(dirname "$ENGINE")"
+  curl -fL --retry 3 -o "$ENGINE" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+  echo "$ENGINE_SHA  $ENGINE" | sha256sum -c
+fi
+
 if [[ "$TARGET" == "apk" ]]; then
   echo "Building Android APK (override EMAILBOT_URL=http://<YOUR_LAN_IP>:${PORT} for phone LAN access)..."
   flutter build apk --release \

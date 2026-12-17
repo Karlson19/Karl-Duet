@@ -9,7 +9,12 @@ import '../models/models.dart';
 import '../services/emailbot_api.dart';
 import '../services/native_bridge.dart';
 import '../services/notification_service.dart';
+import 'autopilot.dart';
+import 'attention.dart' as attention;
+import 'attention.dart' show Attention;
 import 'dictation.dart';
+import 'mail_desk.dart';
+import 'reply_round.dart';
 import 'local_commands.dart';
 
 const String _kPrefUrl = 'emailbot_base_url';
@@ -18,6 +23,8 @@ const String _kPrefDark = 'emailbot_dark_mode';
 const String _kPrefWatchdog = 'karl_duet_watchdog_enabled';
 const String _kPrefAutoSpeak = 'karl_duet_tts_auto_speak';
 const String _kPrefWake = 'karl_duet_hey_jarvis';
+const String _kPrefRest = 'karl_duet_rest_with_screen';
+const String _kPrefScreen = 'karl_duet_screen_to_ai';
 
 const String _kCompileUrl = String.fromEnvironment(
   'EMAILBOT_URL',
@@ -77,7 +84,7 @@ class MessageToConfirm {
 }
 
 class AppController extends ChangeNotifier {
-  late final EmailBotApi api;
+  final EmailBotApi api;
   final NotificationService notifications = NotificationService();
 
   bool initialized = false;
@@ -105,6 +112,46 @@ class AppController extends ChangeNotifier {
   /// After "Hey Jarvis" alone, how long the next phrase counts as the command.
   @visibleForTesting
   Duration wakeFollowupWindow = const Duration(seconds: 10);
+
+  /// After an answer, how long you can simply carry on talking.
+  @visibleForTesting
+  Duration talkWindow = const Duration(seconds: 12);
+
+  /// After you stop in the middle of a sentence, how long Jarvis waits for the rest.
+  @visibleForTesting
+  Duration restOfSentence = const Duration(milliseconds: 4500);
+
+  static const _askedWindow = Duration(seconds: 25);
+  static const _holdWindow = Duration(minutes: 3);
+
+  /// "Hold on" was said: stay quiet until called back.
+  bool _holding = false;
+
+  /// The first half of a sentence, waiting for the second.
+  String _half = '';
+  Timer? _halfTimer;
+  bool _jarvisAsked = false;
+
+  /// What is being answered now, for when you add to it straight away ("… tomorrow").
+  String _current = '';
+  DateTime? _currentSince;
+  bool _addsToCurrent = false;
+  Completer<void>? _dropAnswer;
+
+  /// Phrases in a row that were for somebody else in the room.
+  int _notForMe = 0;
+
+  /// The microphone was opened by the assistant button and closes when the conversation ends.
+  bool _closeMicAfterTalk = false;
+
+  /// Rest the microphone while the screen is off.
+  bool restWithScreen = false;
+
+  /// The note that was dictated last, so "read what I wrote" still works after typing has stopped.
+  DateTime? _noteEndedAt;
+  String _noteApp = '';
+
+  bool _dictationPaused = false;
   Timer? _followupTimer;
   Timer? _pillTimer;
   String? _nextCommand;
@@ -137,7 +184,6 @@ class AppController extends ChangeNotifier {
 
   BotStatus? status;
   List<InboxItem> inbox = const [];
-  List<PendingActionItem> pending = const [];
   List<FollowUpEntry> followups = const [];
   MorningBrief? brief;
   LlmHealth? llmHealth;
@@ -172,18 +218,32 @@ class AppController extends ChangeNotifier {
   int _reconnectSeconds = 2;
   bool _disposed = false;
 
-  AppController() {
-    api = EmailBotApi(baseUrl: _kCompileUrl, authToken: _kCompileToken);
+  AppController({EmailBotApi? api}) : api = api ?? EmailBotApi(baseUrl: _kCompileUrl, authToken: _kCompileToken) {
     NativeBridge.onPhrase = _onPhrase;
     NativeBridge.onPartial = _onPartial;
     NativeBridge.onWakeStopped = _onWakeStopped;
     NativeBridge.onAbilities = _onAbilities;
     NativeBridge.onActionResult = _onActionResult;
+    NativeBridge.onCalled = _onCalled;
+    NativeBridge.onVoicePack = _onVoicePack;
   }
 
   bool get isConfigured => api.normalizedBaseUrl.isNotEmpty && api.authToken.trim().isNotEmpty;
 
-  int get urgentBadgeCount => pending.length + followups.length + commitments.length;
+  /// Today's list, the mail conversations and the replies waiting for a yes.
+  late final MailDesk desk = MailDesk(api);
+
+  List<PendingActionItem> get pending => desk.drafts;
+  set pending(List<PendingActionItem> drafts) => desk.drafts = drafts;
+
+  /// What a tapped notification is about ("thread:…", "msg:…"), until the app has shown it.
+  final opening = ValueNotifier<String?>(null);
+
+  /// What the Mail tab counts: mail that waits for the user's own answer.
+  int get mailBadge => desk.counts.yours;
+
+  int get alertBadge =>
+      incidents.where((i) => i.status == 'active').length + monitors.where((m) => m.lastStatus == 'down').length;
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
@@ -192,6 +252,8 @@ class AppController extends ChangeNotifier {
     isDarkMode = prefs.getBool(_kPrefDark) ?? true;
     watchdogEnabled = prefs.getBool(_kPrefWatchdog) ?? false;
     ttsAutoSpeak = prefs.getBool(_kPrefAutoSpeak) ?? false;
+    _screenAllowed = prefs.getBool(_kPrefScreen) ?? false;
+    restWithScreen = prefs.getBool(_kPrefRest) ?? false;
 
     if (savedUrl != null && savedUrl.isNotEmpty) {
       api.baseUrl = savedUrl;
@@ -209,21 +271,22 @@ class AppController extends ChangeNotifier {
     // "Hey Jarvis" again is the reason this is running at all.
     unawaited(_restoreVoice(wake: prefs.getBool(_kPrefWake) ?? false));
 
+    notifications.onOpen = (about) => opening.value = about;
     await notifications.init(onAction: _handleNotificationAction);
     if (watchdogEnabled) {
       await NativeBridge.setWatchdogEnabled(true);
     }
 
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (pending.any((p) => p.isDelayedAck)) {
+      if (onScreen && pending.any((p) => p.isDelayedAck)) {
         notifyListeners();
       }
     });
 
     _periodicRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (isConfigured && !isLoading) {
-        refreshAll(silent: true);
-      }
+      _checkConnection();
+      // Off screen nobody looks: the server says when something happens, and the rest waits for the next look
+      if (onScreen && isConfigured && !isLoading) refreshAll(silent: true);
     });
 
     if (isConfigured) {
@@ -247,6 +310,7 @@ class AppController extends ChangeNotifier {
     await prefs.setString(_kPrefToken, api.authToken);
 
     _disconnectWebSocket();
+    _lastEventId = null;
     final ok = await refreshAll();
     if (ok) {
       _connectWebSocket();
@@ -254,86 +318,133 @@ class AppController extends ChangeNotifier {
     return ok;
   }
 
-  Future<bool> refreshAll({bool silent = false}) async {
-    if (!isConfigured) return false;
+  /// Whether anybody can see the app. Off screen it only listens for news: asking for everything every half
+  /// minute kept the mobile radio on all night.
+  bool onScreen = true;
+
+  void setOnScreen(bool value) {
+    if (value == onScreen) return;
+    onScreen = value;
+    if (!value || !initialized) return;
+    _checkConnection();
+    freshen();
+  }
+
+  /// Looks again unless what is shown is only just loaded.
+  void freshen() {
+    final at = _loadedAt;
+    if (!isConfigured || (at != null && DateTime.now().difference(at) < const Duration(seconds: 20))) return;
+    refreshAll(silent: true);
+  }
+
+  /// A phone that changes masts can hold a dead connection without knowing it.
+  void _checkConnection() {
+    final heard = _heardAt;
+    if (heard == null || _wsChannel == null || _reconnectTimer?.isActive == true) return;
+    if (DateTime.now().difference(heard).inSeconds > EmailBotApi.quietSeconds + 45) _connectWebSocket();
+  }
+
+  /// When the server last said anything, and the last event it told about.
+  DateTime? _heardAt;
+  int? _lastEventId;
+  DateTime? _loadedAt;
+  DateTime? _restLoadedAt;
+  Future<bool>? _refreshing;
+  Future<bool>? _nextRefresh;
+
+  /// What the first screens show. The rest follows when asked for, or every five minutes.
+  Future<bool> refreshAll({bool silent = false}) {
+    if (!isConfigured) return Future.value(false);
+    final running = _refreshing;
+    // Something may have changed since the running one asked, so one more follows it, but never a pile of them
+    if (running != null) {
+      return _nextRefresh ??= running.then((_) {
+        _nextRefresh = null;
+        return refreshAll(silent: silent);
+      });
+    }
+    return _refreshing = _refresh(silent: silent).whenComplete(() => _refreshing = null);
+  }
+
+  /// One part that fails leaves what it showed before, and never takes the others down with it.
+  Future<Object?> _part<T>(Future<T> Function() load, [void Function(T)? put]) async {
+    try {
+      final got = await load();
+      if (!_disposed) put?.call(got);
+      return null;
+    } catch (e) {
+      return e;
+    }
+  }
+
+  Future<bool> _refresh({required bool silent}) async {
     if (!silent) {
       isLoading = true;
-      errorMessage = null;
       notifyListeners();
     }
-    try {
-      final results = await Future.wait<dynamic>([
-        api.getStatus(),
-        api.getInbox(limit: 100),
-        api.getPending(),
-        api.getFollowups(),
-        api.getBrief(),
-        api.getLlmHealth(),
-        api.getAudit(limit: 50),
-        api.getRules(),
-        api.getIncidents(hours: 24).catchError((_) => <IncidentItem>[]),
-        api.getAnalytics(days: 7).catchError((_) => AnalyticsData.fromJson(const {})),
-        api.getRunbook().catchError((_) => <RunbookNote>[]),
-        api.getBlasts(hours: 24).catchError((_) => <BlastCampaignItem>[]),
-        api.getWeeklyDigest(days: 7).catchError((_) => WeeklyDigestData.fromJson(const {})),
-        api.getEscalations().catchError((_) => <EscalationRoute>[]),
-        api.getPredictions(days: 7).catchError((_) => <PredictiveWarning>[]),
-        api.getCommitments().catchError((_) => <CommitmentItem>[]),
-        api.getMonitors().catchError((_) => <MonitoredEndpoint>[]),
-        api.getMissions().catchError((_) => <WatchMission>[]),
-        api.getCorrelations(hours: 24).catchError((_) => <CorrelatedCluster>[]),
-        api.getWritingDna().catchError((_) => WritingDnaProfile.fromJson(const {})),
-        api.getOpsEvents().catchError((_) => <OpsEventItem>[]),
-        api.getPreShiftBrief().catchError((_) => PreShiftBrief.fromJson(const {})),
-        api.getMemories().catchError((_) => <JarvisMemoryItem>[]),
-        api.getTribalOwners().catchError((_) => <TribalOwnerItem>[]),
-        api.getSlaRadar().catchError((_) => SlaRadarData.fromJson(const {})),
-        api.getPersonalTasks(status: 'open').catchError((_) => <PersonalTaskItem>[]),
-      ]);
-      unawaited(_loadVocabulary());
-      status = results[0] as BotStatus;
-      inbox = results[1] as List<InboxItem>;
-      pending = results[2] as List<PendingActionItem>;
-      followups = results[3] as List<FollowUpEntry>;
-      brief = results[4] as MorningBrief;
-      llmHealth = results[5] as LlmHealth;
-      audit = results[6] as List<AuditEntry>;
-      rulesJson = results[7] as Map<String, dynamic>;
-      incidents = results[8] as List<IncidentItem>;
-      analytics = results[9] as AnalyticsData;
-      runbooks = results[10] as List<RunbookNote>;
-      blasts = results[11] as List<BlastCampaignItem>;
-      weeklyDigest = results[12] as WeeklyDigestData;
-      escalations = results[13] as List<EscalationRoute>;
-      predictions = results[14] as List<PredictiveWarning>;
-      commitments = results[15] as List<CommitmentItem>;
-      monitors = results[16] as List<MonitoredEndpoint>;
-      missions = results[17] as List<WatchMission>;
-      correlations = results[18] as List<CorrelatedCluster>;
-      writingDna = results[19] as WritingDnaProfile;
-      opsEvents = results[20] as List<OpsEventItem>;
-      preShiftBrief = results[21] as PreShiftBrief;
-      memories = results[22] as List<JarvisMemoryItem>;
-      tribalOwners = results[23] as List<TribalOwnerItem>;
-      slaRadar = results[24] as SlaRadarData;
-      personalTasks = results[25] as List<PersonalTaskItem>;
-      errorMessage = null;
-      _syncHomeWidget();
-      return true;
-    } catch (e) {
-      errorMessage = e.toString();
-      return false;
-    } finally {
-      isLoading = false;
-      if (!_disposed) notifyListeners();
-    }
+    final problems = await Future.wait([
+      _part(api.getStatus, (v) => status = v),
+      _part(desk.loadDrafts),
+      _part(desk.loadToday),
+      _part(() => desk.loadList('yours')),
+      _part(() => api.getIncidents(hours: 24), (v) => incidents = v),
+      _part(api.getMonitors, (v) => monitors = v),
+    ]);
+    // Without these two there is nothing to show, so then the server is out of reach
+    final problem = problems[0] ?? problems[1];
+    errorMessage = problem == null ? null : plainError(problem);
+    if (problem == null) _loadedAt = DateTime.now();
+    isLoading = false;
+    if (_disposed) return false;
+    if (problem == null) _syncHomeWidget();
+    notifyListeners();
+    final stale = _restLoadedAt == null || DateTime.now().difference(_restLoadedAt!) > const Duration(minutes: 5);
+    if (problem == null && (!silent || stale)) unawaited(loadRest());
+    return problem == null;
+  }
+
+  /// Everything behind the first screens: reports, rules, memory, the other mail lists.
+  Future<void> loadRest() async {
+    if (!isConfigured) return;
+    _restLoadedAt = DateTime.now();
+    unawaited(_loadVocabulary());
+    await Future.wait([
+      _part(() => desk.loadList('clients')),
+      _part(() => desk.loadList('waiting')),
+      _part(() => api.getInbox(limit: 100), (v) => inbox = v),
+      _part(api.getFollowups, (v) => followups = v),
+      _part(api.getBrief, (v) => brief = v),
+      _part(api.getLlmHealth, (v) => llmHealth = v),
+      _part(() => api.getAudit(limit: 50), (v) => audit = v),
+      _part(api.getRules, (v) => rulesJson = v),
+      _part(() => api.getAnalytics(days: 7), (v) => analytics = v),
+      _part(api.getRunbook, (v) => runbooks = v),
+      _part(() => api.getBlasts(hours: 24), (v) => blasts = v),
+      _part(() => api.getWeeklyDigest(days: 7), (v) => weeklyDigest = v),
+      _part(api.getEscalations, (v) => escalations = v),
+      _part(() => api.getPredictions(days: 7), (v) => predictions = v),
+      _part(api.getCommitments, (v) => commitments = v),
+      _part(api.getMissions, (v) => missions = v),
+      _part(() => api.getCorrelations(hours: 24), (v) => correlations = v),
+      _part(api.getWritingDna, (v) => writingDna = v),
+      _part(api.getOpsEvents, (v) => opsEvents = v),
+      _part(api.getPreShiftBrief, (v) => preShiftBrief = v),
+      _part(api.getMemories, (v) => memories = v),
+      _part(api.getTribalOwners, (v) => tribalOwners = v),
+      _part(api.getSlaRadar, (v) => slaRadar = v),
+      _part(() => api.getPersonalTasks(status: 'open'), (v) => personalTasks = v),
+    ]);
+    if (_disposed) return;
+    _syncHomeWidget();
+    notifyListeners();
   }
 
   void _connectWebSocket() {
     if (!isConfigured || _disposed) return;
     _disconnectWebSocket();
     try {
-      _wsChannel = api.connectWebSocket();
+      _heardAt = DateTime.now();
+      _wsChannel = api.connectWebSocket(since: _lastEventId);
       _wsChannel!.ready.catchError((_) {});
       _wsSub = _wsChannel!.stream.listen(
         (raw) {
@@ -341,80 +452,23 @@ class AppController extends ChangeNotifier {
           try {
             final msg = jsonDecode(raw.toString()) as Map<String, dynamic>;
             final type = (msg['type'] ?? '').toString();
+            _heardAt = DateTime.now();
+            final id = (msg['id'] as num?)?.toInt();
             if (type == 'connected') {
+              _lastEventId ??= id;
               wsConnected = true;
               _reconnectSeconds = 2;
               notifyListeners();
               return;
             }
             if (type == 'ping') return;
+            if (id != null) _lastEventId = id;
+
+            // Heard late: an answer that "goes out soon" has long gone out
+            if (msg['missed'] == true && type == 'vip_ack_queued') return _refreshSoon();
 
             final data = (msg['data'] as Map?) ?? const {};
-            if (type == 'vip_ack_queued') {
-              final subj = (data['subject'] ?? '').toString();
-              final rec = (data['recipient'] ?? 'VIP').toString();
-              final aid = (data['action_id'] ?? '').toString();
-              liveEventBanner = 'VIP Auto-Ack queued for $rec';
-              if (pushNotificationsEnabled) {
-                notifications.showVipAlarm(
-                  actionId: aid,
-                  title: '🚨 VIP Boss Auto-Ack ($rec)',
-                  body: '$subj — "${data['draft_body'] ?? ''}"',
-                );
-              }
-            } else if (type == 'email_processed') {
-              final cat = (data['category'] ?? 'mail').toString();
-              final subj = (data['subject'] ?? '').toString();
-              final sender = (data['sender'] ?? '').toString();
-              final mid = (data['message_id'] ?? '').toString();
-              final sig = (data['signal_class'] ?? (cat == 'noc_watch' ? 'noc_watch' : 'noc_act_now')).toString();
-              final notified = data['notified'] == true;
-              if (cat == 'noc_act_now' || cat == 'vip') {
-                liveEventBanner = subj;
-                if (pushNotificationsEnabled) {
-                  notifications.showSignalAlert(
-                    signalClass: cat == 'vip' ? 'vip_boss' : sig,
-                    title: sig == 'outage_storm'
-                        ? 'OUTAGE STORM · $subj'
-                        : sig == 'blast_stalled'
-                            ? 'BLAST STALLED · $subj'
-                            : '[ACT NOW] $subj',
-                    body: (data['summary'] ?? 'From: $sender').toString(),
-                    messageId: mid,
-                  );
-                }
-              } else if (cat == 'noc_watch' && notified) {
-                liveEventBanner = 'Watch: $subj';
-                if (pushNotificationsEnabled) {
-                  notifications.showSignalAlert(
-                    signalClass: 'noc_watch',
-                    title: '[WATCH] $subj',
-                    body: (data['summary'] ?? 'From: $sender').toString(),
-                    messageId: mid,
-                  );
-                }
-              }
-            } else if (type == 'followup_nudged') {
-              final subj = (data['subject'] ?? '').toString();
-              final rec = (data['recipient'] ?? 'VIP').toString();
-              final isPersonalReminder = subj.startsWith('⏰') || rec.startsWith('Jarvis');
-              final isSlaWarning = subj.startsWith('🔥');
-              liveEventBanner = isPersonalReminder ? subj : '⏰ Follow-up due: $subj';
-              if (pushNotificationsEnabled) {
-                notifications.showUrgentAlert(
-                  title: isPersonalReminder
-                      ? 'Jarvis Reminder'
-                      : (isSlaWarning ? 'Boss SLA Alert ($rec)' : '⏰ Follow-Up Reminder ($rec)'),
-                  body: isPersonalReminder
-                      ? subj
-                      : (isSlaWarning
-                          ? '$subj — Open Karl Duet to send a 1-tap interim update.'
-                          : 'You acked "$subj" earlier — send your real update!'),
-                  subText: isPersonalReminder ? 'REMINDER' : (isSlaWarning ? 'SLA RISK' : 'FOLLOW-UP'),
-                );
-              }
-            }
-            refreshAll(silent: true);
+            _onServerEvent(type, data);
           } catch (_) {}
         },
         onDone: _scheduleReconnect,
@@ -423,6 +477,94 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       _scheduleReconnect();
     }
+  }
+
+  static const _mailEvents = {
+    'conversation_changed',
+    'draft_ready',
+    'client_waiting',
+    'today_changed',
+    'action_updated',
+    'task_updated',
+    'email_processed',
+    'vip_ack_queued',
+    'incident_resolved',
+    'monitor_recovered',
+    'monitor_down',
+    'followup_nudged',
+    'followup_resolved',
+  };
+
+  void _onServerEvent(String type, Map data) {
+    String s(String k) => (data[k] ?? '').toString();
+    final push = pushNotificationsEnabled;
+    if (type == 'vip_ack_queued') {
+      final to = s('recipient').isEmpty ? 'a VIP' : s('recipient');
+      liveEventBanner = 'A short answer to $to goes out soon unless you stop it.';
+      if (push) {
+        notifications.showVipAlarm(
+          actionId: s('action_id'),
+          threadId: s('thread_id'),
+          title: 'Answering $to soon',
+          body: '${s('subject')}\n${s('draft_body')}'.trim(),
+        );
+      }
+    } else if (type == 'email_processed') {
+      final kind = s('category').isEmpty ? 'mail' : s('category');
+      final signal = s('signal_class').isEmpty ? (kind == 'noc_watch' ? 'noc_watch' : 'noc_act_now') : s('signal_class');
+      final loud = kind == 'noc_act_now' || kind == 'vip';
+      if (loud || (kind == 'noc_watch' && data['notified'] == true)) {
+        liveEventBanner = s('subject');
+        if (push) {
+          notifications.showSignalAlert(
+            signalClass: kind == 'vip' ? 'vip_boss' : (loud ? signal : 'noc_watch'),
+            title: s('subject'),
+            body: s('summary').isEmpty ? 'From ${s('sender')}' : s('summary'),
+            messageId: s('message_id'),
+          );
+        }
+      }
+    } else if (type == 'client_waiting') {
+      final who = s('name').isEmpty ? 'A client' : s('name');
+      liveEventBanner = '$who has waited ${s('waited')} and nobody has answered.';
+      if (push) {
+        notifications.showStandardAlert(title: '$who is still waiting', body: '${s('subject')}. Nobody has answered for ${s('waited')}.', payload: 'thread:${s('thread_id')}');
+      }
+    } else if (type == 'draft_ready') {
+      if (push && !desk.writing.contains(s('thread_id'))) {
+        notifications.showStandardAlert(
+          title: 'A reply is ready for you',
+          body: [s('subject'), s('recipient')].where((t) => t.isNotEmpty).join('\nTo '),
+          payload: 'thread:${s('thread_id')}',
+        );
+      }
+    } else if (type == 'followup_nudged') {
+      final subject = s('subject').replaceFirst(RegExp(r'^[^\w"]+'), '');
+      final reminder = s('subject').startsWith('⏰') || s('recipient').startsWith('Jarvis');
+      liveEventBanner = reminder ? subject : 'You promised an answer: $subject';
+      if (push) {
+        notifications.showUrgentAlert(
+          title: reminder ? 'Reminder' : '${s('recipient').isEmpty ? 'Somebody' : s('recipient')} waits for your answer',
+          body: subject,
+          subText: reminder ? 'Reminder' : 'Promise',
+          payload: s('thread_id').isEmpty ? 'today' : 'thread:${s('thread_id')}',
+        );
+      }
+    }
+    notifyListeners();
+    if (!_mailEvents.contains(type)) _restLoadedAt = null; // something behind the first screens changed
+    _refreshSoon();
+  }
+
+  Timer? _eventTimer;
+
+  /// Alerts come in bursts; one look after the burst is enough.
+  void _refreshSoon() {
+    // Off screen the only thing that shows it is the home screen widget, and that can be ten minutes behind
+    final at = _loadedAt;
+    if (!onScreen && at != null && DateTime.now().difference(at) < const Duration(minutes: 10)) return;
+    _eventTimer?.cancel();
+    _eventTimer = Timer(const Duration(milliseconds: 700), () => refreshAll(silent: true));
   }
 
   void _disconnectWebSocket() {
@@ -443,7 +585,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(Duration(seconds: _reconnectSeconds), () {
-      _reconnectSeconds = (_reconnectSeconds * 2).clamp(2, 20);
+      _reconnectSeconds = (_reconnectSeconds * 2).clamp(2, onScreen ? 20 : 60);
       _connectWebSocket();
     });
   }
@@ -704,7 +846,10 @@ class AppController extends ChangeNotifier {
   /// Asks Jarvis and returns the answer it showed, or null if a previous question is still running.
   /// [speakReply]: null follows the Auto-Speak setting; voice questions pass true (voice in, voice
   /// out), and callers that speak the answer themselves (Jarvis mode, wake word) pass false.
-  Future<String?> sendChatMessage(String text, {bool? speakReply, bool inCall = false}) async {
+  ///
+  /// [overheard]: said without Jarvis's name while a conversation was open. The answer is '' when it turns
+  /// out to have been for somebody else.
+  Future<String?> sendChatMessage(String text, {bool? speakReply, bool inCall = false, bool overheard = false}) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return null;
     final speak = speakReply ?? ttsAutoSpeak;
@@ -769,12 +914,23 @@ class AppController extends ChangeNotifier {
     }
 
     final historyPayload = chatTurns.where((t) => !t.onPhone).map((t) => t.toHistoryJson()).toList();
-    chatTurns.add(ChatTurn(role: 'user', text: trimmed));
+    final asked = ChatTurn(role: 'user', text: trimmed);
+    chatTurns.add(asked);
     isChatThinking = true;
     notifyListeners();
+    final drop = _dropAnswer = Completer<void>();
 
     try {
-      final resp = await api.chatWithAgent(trimmed, history: historyPayload);
+      final canOperate = phoneAbilities['hands'] == true;
+      final onScreen = canOperate ? await NativeBridge.frontApp() : '';
+      final resp = await Future.any<Map<String, dynamic>?>([
+        api.chatWithAgent(trimmed, history: historyPayload, onScreen: onScreen, canOperate: canOperate, overheard: overheard),
+        drop.future.then((_) => null),
+      ]);
+      if (resp == null || (overheard && resp['for_me'] == false)) {
+        chatTurns.remove(asked);
+        return '';
+      }
       final highlights =
           ((resp['highlights'] as List?) ?? const []).map((e) => e.toString()).toList();
       final prov = (resp['provider'] ?? '').toString();
@@ -785,6 +941,15 @@ class AppController extends ChangeNotifier {
       Map<String, dynamic>? deviceAction;
       if (rawDeviceAction is Map && rawDeviceAction.isNotEmpty) {
         deviceAction = _safeServerAction(rawDeviceAction.map((k, v) => MapEntry(k.toString(), v)));
+        if (deviceAction?['type'] == 'do_on_phone') {
+          // The job is what you said, word for word, never wording that came back from the server
+          final said = chatTurns.where((t) => t.role == 'user').map((t) => t.text).toList()..removeLast();
+          deviceAction = {
+            'type': 'do_on_phone',
+            'goal': trimmed,
+            'earlier': said.skip(said.length > 3 ? said.length - 3 : 0).toList(),
+          };
+        }
       }
       var effectiveAnswer = answerText;
       var turn = ChatTurn(
@@ -838,6 +1003,7 @@ class AppController extends ChangeNotifier {
       return _kOfflineAnswer;
     } finally {
       isChatThinking = false;
+      _dropAnswer = null;
       notifyListeners();
     }
   }
@@ -881,8 +1047,20 @@ class AppController extends ChangeNotifier {
             {'type': kind, 'contact': to.contact, 'phone': to.phone, 'text': to.text}));
       }
     }
-    return switch (parseLocalCommand(text, inCall: inCall)) {
+    final job = _jobAwaitingOk;
+    if (job != null) {
+      _jobAwaitingOk = null;
+      if (Autopilot.isYes(text)) return () => _allowScreenAndWork(job);
+      if (Autopilot.isNo(text)) return () async => "Okay, I won't work inside apps.";
+    }
+    final command = parseLocalCommand(text, inCall: inCall);
+    final order = command != null && command is! MailReplies;
+    final answer = replyRound.answer(text, order: order);
+    if (answer != null) return answer;
+    if (order) replyRound.stop(); // a new subject: a later "send it" must not mean the mail
+    return switch (command) {
       null => null,
+      MailReplies(:final write) => write ? replyRound.writeAll : replyRound.begin,
       PhoneCommand(:final action) when action['contact'] == '' && action['phone'] == '' => () async {
           _askWho((action['type'] ?? '').toString());
           return 'Who should I message?';
@@ -920,9 +1098,16 @@ class AppController extends ChangeNotifier {
     _messageKindUntil = DateTime.now().add(const Duration(seconds: 60));
   }
 
+  /// Going through the written replies out loud.
+  late final ReplyRound replyRound = ReplyRound(desk);
+
   /// Jarvis asked something ("Send it?", "Which Ama?") and the next thing said answers it.
   bool get awaitingVoiceReply =>
-      messageToConfirm != null || _messageKindToAddress != null || _pendingDeviceSuggestions.isNotEmpty;
+      messageToConfirm != null ||
+      _messageKindToAddress != null ||
+      _jobAwaitingOk != null ||
+      replyRound.open ||
+      _pendingDeviceSuggestions.isNotEmpty;
 
   Future<String> confirmMessage() async {
     final m = messageToConfirm;
@@ -958,7 +1143,134 @@ class AppController extends ChangeNotifier {
     return spoken.isNotEmpty ? spoken : (result['message'] ?? '').toString().trim();
   }
 
+  // --- Working inside other apps ---
+
+  Autopilot? _worker;
+  bool _screenAllowed = false;
+  List<String>? _installedApps;
+
+  /// A job that waits for the one-time "may I send what's on the screen to the AI?".
+  ({String goal, List<String> earlier})? _jobAwaitingOk;
+
+  /// What Jarvis is doing in another app right now, or null.
+  String? workingOn;
+
+  void stopWorking() => _worker?.stop();
+
+  /// Jobs that need the app worked step by step, not just opened.
+  String? _jobIn(Map<String, dynamic> action) {
+    String words(String key) => (action[key] ?? '').toString().replaceAll('_', ' ').trim();
+    final app = words('app') == 'auto' ? '' : words('app');
+    final using = app.isEmpty ? '' : ' with $app';
+    return switch (action['type']) {
+      'do_on_phone' => words('goal'),
+      'book_ride' when words('destination').isNotEmpty => 'Get me a ride to ${words('destination')}$using',
+      'order_food' when words('query').isNotEmpty => 'Order ${words('query')} for delivery$using',
+      _ => null,
+    };
+  }
+
+  Future<String> _allowScreenAndWork(({String goal, List<String> earlier}) job) async {
+    _screenAllowed = true;
+    try {
+      await (await SharedPreferences.getInstance()).setBool(_kPrefScreen, true);
+    } catch (_) {}
+    return (await _work(job.goal, job.earlier))['message'] as String;
+  }
+
+  Future<Map<String, dynamic>> _work(String goal, List<String> earlier) async {
+    Map<String, dynamic> say(bool ok, String message) => {'ok': ok, 'message': message, 'override_answer': true};
+    if (_worker != null) return say(false, 'I am still busy with the last one. Say stop to end it.');
+    if (!_screenAllowed) {
+      _jobAwaitingOk = (goal: goal, earlier: earlier);
+      return say(
+          false,
+          'To work inside apps I send the words on the screen to your server and its AI while I work. '
+          'Never from password, bank or money apps. Is that okay?');
+    }
+    final listenToo = !wakeWordEnabled && !jarvisActive; // so "stop" is heard while another app is open
+    if (listenToo) await toggleWakeWord(true, remember: false);
+    final worker = _worker = Autopilot(
+      read: NativeBridge.readScreen,
+      act: NativeBridge.actOnScreen,
+      next: (goal, app, screen, history, userSaid) async => api.nextPhoneStep(
+        goal: goal,
+        app: app,
+        screen: screen,
+        history: history,
+        userSaid: userSaid,
+        installed: _installedApps ??= await NativeBridge.installedApps(),
+      ),
+      ask: _askAloud,
+      openApp: (app) async => (await NativeBridge.executeDeviceAction({'type': 'open_app', 'app': app}))['ok'] == true,
+      show: _showWork,
+    );
+    _showWork('Working on it');
+    try {
+      final done = await worker.run(earlier.isEmpty
+          ? goal
+          : '$goal\n(Said just before, for context: ${earlier.map((e) => '"$e"').join(', ')})');
+      return say(done.ok, done.message);
+    } finally {
+      _worker = null;
+      workingOn = null;
+      notifyListeners();
+      unawaited(NativeBridge.pill(''));
+      if (listenToo) await toggleWakeWord(false, remember: false);
+    }
+  }
+
+  void _showWork(String doing) {
+    if (_worker == null) return;
+    workingOn = doing;
+    notifyListeners();
+    unawaited(NativeBridge.pill(doing));
+  }
+
+  /// Asks out loud and waits for the answer. Two quiet turns count as no answer.
+  Future<String?> _askAloud(String question) async {
+    workingOn = question;
+    notifyListeners();
+    await NativeBridge.pill(question, listening: true);
+    if (_inCall) {
+      await NativeBridge.cue();
+    } else {
+      await NativeBridge.speakAndWait(question);
+    }
+    for (var tries = 0; tries < 2 && !_disposed; tries++) {
+      unawaited(NativeBridge.pill(question, listening: true));
+      final turn = await NativeBridge.listen();
+      if (turn == null) return null;
+      final said = (await turn.heard).text.replaceFirst(RegExp(r'^(?:hey )?jarvis[\s,.!]*', caseSensitive: false), '').trim();
+      if (said.isNotEmpty) return said;
+    }
+    return null;
+  }
+
+  /// Something heard while Jarvis is busy in another app.
+  void _heardWhileWorking(String heard) {
+    final named = jarvisWakePhrase.firstMatch(heard);
+    final words = (named?.group(1) ?? heard).trim();
+    if (_stopWork.hasMatch(words)) {
+      _worker?.stop();
+      _showWork('Stopping');
+    } else if (named != null && words.isNotEmpty) {
+      _worker?.tell(words);
+      _showWork(words);
+    }
+  }
+
+  static final _stopWork = RegExp(
+      r"^(?:(?:no|okay|please|just)[\s,]+)*(?:stop|stop (?:it|that|there|now|working)|cancel(?: (?:it|that))?|leave it|never ?mind|that'?s enough)(?:[\s,]+(?:jarvis|please|now|stop))*[.!]*$",
+      caseSensitive: false);
+
   Future<Map<String, dynamic>> _runPhoneAction(Map<String, dynamic> action) async {
+    final job = _jobIn(action);
+    if (job != null && job.isNotEmpty && phoneAbilities['hands'] == true) {
+      final earlier = ((action['earlier'] as List?) ?? const []).map((e) => e.toString()).toList();
+      return _work(job, earlier);
+    }
+    if (action['type'] == 'do_on_phone') return {'ok': false, 'message': _kNeedsHands, 'override_answer': true};
     final result = await NativeBridge.executeDeviceAction(action);
     _noteResult(result);
     return result;
@@ -1066,6 +1378,7 @@ class AppController extends ChangeNotifier {
   List<ChatTurn> clearChat() {
     final old = List.of(chatTurns);
     chatTurns.clear();
+    replyRound.stop();
     _messageToConfirm = null;
     _messageKind = null;
     _pendingDeviceSuggestions = const [];
@@ -1095,6 +1408,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _handleNotificationAction(String actionId, String? payload) async {
     if (payload == null || payload.isEmpty) return;
+    payload = payload.split('|').first;
     try {
       if (actionId == 'cancel_ack' && payload.startsWith('action:')) {
         await cancelAction(payload.substring(7));
@@ -1455,10 +1769,14 @@ class AppController extends ChangeNotifier {
       await _jarvisSay(_jarvisSkipBriefing ? '' : buildSpokenBriefingScript());
 
       var emptyTurns = 0;
+      var half = '';
+      var asked = false;
+      DateTime? holdUntil;
       while (jarvisActive && !_disposed) {
         jarvisPhase = 'listening';
         voicePartial = '';
-        jarvisSubtitle = 'Listening… speak naturally (say "stop" to finish)';
+        final holding = holdUntil != null && DateTime.now().isBefore(holdUntil);
+        jarvisSubtitle = holding ? 'Take your time' : (half.isEmpty ? 'Listening…' : '$half…');
         notifyListeners();
 
         // The phone decides when you have finished: at your first real pause, however long you talk
@@ -1479,22 +1797,41 @@ class AppController extends ChangeNotifier {
         jarvisSubtitle = 'Working on it…';
         notifyListeners();
 
-        final spoken = await _wordsOf(heard);
+        var spoken = await _wordsOf(heard);
         if (!jarvisActive) break;
 
         if (spoken.isEmpty) {
-          emptyTurns++;
-          jarvisHeard = '';
-          if (emptyTurns >= 2) {
-            jarvisSubtitle = 'Standing by — Jarvis Mode ended.';
-            break;
+          if (half.isEmpty) {
+            jarvisHeard = '';
+            if (holding) continue;
+            // Quiet once after a question is thinking; quiet twice is somebody who has left
+            if (++emptyTurns >= 2) break;
+            continue;
           }
-          jarvisPhase = 'speaking';
-          jarvisSubtitle = 'Didn\'t catch that — try again or say stop.';
-          notifyListeners();
-          await _jarvisSay('I did not catch that. What would you like me to do?');
-          continue;
+          spoken = half; // the rest never came
+          half = '';
+        } else {
+          spoken = attention.join(half, spoken);
+          half = '';
+          switch (attention.judge(spoken, named: true, asked: asked || awaitingVoiceReply, holding: holding)) {
+            case Attention.holdOn:
+              holdUntil = DateTime.now().add(_holdWindow);
+              continue;
+            case Attention.resume || Attention.nothing:
+              holdUntil = null;
+              continue;
+            case Attention.unfinished:
+              half = spoken;
+              continue;
+            case Attention.goodbye:
+              jarvisHeard = spoken;
+              jarvisActive = false;
+              continue;
+            case Attention.command || Attention.unsure:
+              break;
+          }
         }
+        holdUntil = null;
         emptyTurns = 0;
         final low = voiceCommandText(spoken);
         jarvisSubtitle = 'Heard: "$spoken"';
@@ -1502,14 +1839,10 @@ class AppController extends ChangeNotifier {
         jarvisReply = '';
         notifyListeners();
 
-        if (jarvisExitCommand.hasMatch(low)) {
-          jarvisPhase = 'speaking';
-          notifyListeners();
-          await _jarvisSay('Standing by. Have a smooth shift.');
-          break;
-        }
+        if (messageToConfirm == null && jarvisExitCommand.hasMatch(low)) break;
 
-        final replyToSpeak = await _spokenShortcut(spoken, emailReplies: true) ??
+        final replyToSpeak = await _noteOrder(spoken) ??
+            await _spokenShortcut(spoken, emailReplies: true) ??
             await sendChatMessage(spoken, speakReply: false) ??
             _kBusyAnswer;
 
@@ -1519,6 +1852,7 @@ class AppController extends ChangeNotifier {
         jarvisSubtitle = replyToSpeak;
         notifyListeners();
         await _jarvisSay(replyToSpeak);
+        asked = replyToSpeak.trimRight().endsWith('?');
         if (awaitingVoiceReply) continue;
         final lastTurn = chatTurns.isNotEmpty ? chatTurns.last : null;
         final lastAction = lastTurn?.deviceAction;
@@ -1682,7 +2016,9 @@ class AppController extends ChangeNotifier {
   Future<void> _restoreVoice({required bool wake}) async {
     if (!NativeBridge.isAndroid) return;
     phoneAbilities = await NativeBridge.abilities();
+    if (restWithScreen) await NativeBridge.setRestWithScreen(true);
     if (wake) await toggleWakeWord(true);
+    await loadVoiceState();
     if (!_disposed) notifyListeners();
   }
 
@@ -1704,6 +2040,7 @@ class AppController extends ChangeNotifier {
       if (!enabled) {
         wakeWordEnabled = false;
         _nextCommand = null;
+        _closeMicAfterTalk = false;
         _closeFollowup();
         wakeWordStatus = 'Off';
         notifyListeners();
@@ -1755,6 +2092,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> openPhoneSetting(String which) => NativeBridge.openAbilitySettings(which);
 
+  // --- A conversation: after the first "Hey Jarvis" you just talk ---
+
   bool get _followupOpen {
     final until = _wakeFollowupUntil;
     return until != null && DateTime.now().isBefore(until);
@@ -1764,26 +2103,150 @@ class AppController extends ChangeNotifier {
   void _openFollowup(Duration window) {
     _wakeFollowupUntil = DateTime.now().add(window);
     _followupTimer?.cancel();
-    _followupTimer = Timer(window, () {
-      _wakeFollowupUntil = null;
-      _showWakeIdle();
-    });
+    _followupTimer = Timer(window, _talkOver);
   }
 
   void _closeFollowup() {
     _followupTimer?.cancel();
     _wakeFollowupUntil = null;
+    _holding = false;
+    _jarvisAsked = false;
+  }
+
+  /// Nobody said anything more, or the goodbye was said.
+  void _talkOver() {
+    _closeFollowup();
+    _forgetHalf();
+    _notForMe = 0;
+    _showWakeIdle();
+    if (_closeMicAfterTalk && !_wakeProcessing && !dictating && _worker == null && !_disposed) {
+      unawaited(toggleWakeWord(false, remember: false));
+    }
+  }
+
+  void _forgetHalf() {
+    _halfTimer?.cancel();
+    _half = '';
+  }
+
+  /// Jarvis has answered; you can simply go on. Not on a call, where somebody else is talking too, and not
+  /// over music, whose words are nobody's command.
+  Future<void> _keepTalking({required bool asked}) async {
+    if (!wakeWordEnabled || dictating || _worker != null || _disposed) return;
+    if (!asked && (_inCall || await NativeBridge.musicPlaying())) return _talkOver();
+    _pillTimer?.cancel();
+    _openFollowup(asked ? _askedWindow : talkWindow);
+    _jarvisAsked = asked;
+    wakeWordStatus = 'Listening';
+    notifyListeners();
+    unawaited(NativeBridge.pill('Listening', listening: true));
+  }
+
+  void _holdOn() {
+    _forgetHalf();
+    final asked = _jarvisAsked;
+    _openFollowup(_holdWindow);
+    _holding = true;
+    _jarvisAsked = asked;
+    wakeWordStatus = 'Take your time';
+    notifyListeners();
+    unawaited(NativeBridge.pill('Take your time', listening: true));
+  }
+
+  /// "Remind me to …": wait for the rest, but not for ever.
+  void _waitForRest(String half, {required bool overheard}) {
+    _half = half;
+    _openFollowup(restOfSentence + const Duration(seconds: 2));
+    wakeWordStatus = '$half…';
+    notifyListeners();
+    unawaited(NativeBridge.pill(wakeWordStatus, listening: true));
+    _halfTimer?.cancel();
+    _halfTimer = Timer(restOfSentence, () {
+      final said = _half;
+      _forgetHalf();
+      if (said.isNotEmpty && !_wakeProcessing && wakeWordEnabled && !_disposed) unawaited(_obey(said, overheard: overheard));
+    });
+  }
+
+  /// The assistant button was pressed, or "open Jarvis" was said to another assistant.
+  Future<void> _onCalled(bool inApp) async {
+    if (_disposed) return;
+    if (_worker != null) return stopWorking();
+    if (dictating) return stopDictation();
+    if (inApp) {
+      if (!jarvisActive) await startJarvisSession(briefing: false);
+      return;
+    }
+    if (jarvisActive) await stopJarvisMode();
+    if (!wakeWordEnabled) {
+      if (!await toggleWakeWord(true, remember: false)) {
+        unawaited(NativeBridge.pill(wakeWordStatus));
+        return;
+      }
+      _closeMicAfterTalk = true;
+    }
+    _forgetHalf();
+    _closeFollowup();
+    await _obey('');
+  }
+
+  // --- The natural voice ---
+
+  /// Whether the natural voice is on this phone.
+  bool naturalVoice = false;
+
+  /// Which of its ten voices speaks.
+  int voiceSpeaker = 0;
+
+  /// Download progress, or null when nothing is being fetched.
+  int? voicePercent;
+  String? voiceProblem;
+
+  void _onVoicePack(Map<String, dynamic> state) {
+    if (_disposed || state.isEmpty) return;
+    naturalVoice = state['natural'] == true;
+    voiceSpeaker = (state['speaker'] as num?)?.toInt() ?? 0;
+    final percent = (state['percent'] as num?)?.toInt() ?? -1;
+    voicePercent = percent < 0 ? null : percent;
+    voiceProblem = state['problem'] as String?;
+    notifyListeners();
+  }
+
+  Future<void> loadVoiceState() async => _onVoicePack(await NativeBridge.voiceState());
+
+  Future<void> fetchNaturalVoice() async {
+    if (voicePercent != null) return;
+    voicePercent = 0;
+    voiceProblem = null;
+    notifyListeners();
+    await NativeBridge.fetchVoice();
+  }
+
+  /// Switches to voice [speaker] and lets you hear it.
+  Future<void> pickVoice(int speaker) async {
+    _onVoicePack(await NativeBridge.pickVoice(speaker));
+    unawaited(NativeBridge.speakAndWait("Hi, I'm Jarvis. You have two meetings today, and Ama is waiting for a reply."));
+  }
+
+  /// Rest the microphone (and its green dot) whenever the screen is off.
+  Future<void> setRestWithScreen(bool on) async {
+    restWithScreen = on;
+    notifyListeners();
+    await NativeBridge.setRestWithScreen(on);
+    try {
+      await (await SharedPreferences.getInstance()).setBool(_kPrefRest, on);
+    } catch (_) {}
   }
 
   void _showWakeIdle() {
-    if (_disposed || !wakeWordEnabled || jarvisActive || dictating || _followupOpen) return;
+    if (_disposed || !wakeWordEnabled || jarvisActive || dictating || _followupOpen || _worker != null) return;
     wakeWordStatus = _kWakeIdle;
     notifyListeners();
     unawaited(NativeBridge.pill(''));
   }
 
   void _onPartial(String text, bool inCall) {
-    if (_disposed || text.isEmpty) return;
+    if (_disposed || text.isEmpty || _worker != null) return;
     if (isRecordingVoice) {
       voicePartial = text;
       notifyListeners();
@@ -1791,16 +2254,30 @@ class AppController extends ChangeNotifier {
     }
     if (dictating) {
       _watchDictation();
-      unawaited(NativeBridge.pill(text, listening: true));
+      if (!_dictationPaused) unawaited(NativeBridge.pill(text, listening: true));
       return;
     }
-    if (!wakeWordEnabled || jarvisActive || _wakeProcessing) return;
+    if (!wakeWordEnabled || jarvisActive) return;
+    if (_wakeProcessing) {
+      // Still talking right after asking: it belongs to the question
+      final since = _currentSince;
+      if (since != null && DateTime.now().difference(since) < const Duration(milliseconds: 1800)) _addsToCurrent = true;
+      return;
+    }
+    if (_holding) return; // it is somebody else's turn; don't show their words
     var shown = text;
     if (_followupOpen) {
-      _openFollowup(wakeFollowupWindow); // still talking: don't let the window close on them
+      final asked = _jarvisAsked;
+      _openFollowup(talkWindow); // still talking: don't let the window close on them
+      _jarvisAsked = asked;
+      if (_half.isNotEmpty) {
+        _halfTimer?.cancel();
+        shown = attention.join(_half, text);
+      }
     } else {
       final call = jarvisWakePhrase.firstMatch(text);
       if (call == null) return;
+      NativeBridge.warmVoice();
       shown = call.group(1)!.trim();
     }
     wakeWordStatus = shown.isEmpty ? 'Listening' : shown;
@@ -1809,53 +2286,106 @@ class AppController extends ChangeNotifier {
   }
 
   /// The command in [heard] ('' for "Hey Jarvis" alone), or null for talk that isn't for Jarvis.
-  String? _commandIn(String heard, bool inCall) {
+  ({String text, bool named})? _commandIn(String heard, bool inCall) {
     final named = jarvisWakePhrase.firstMatch(heard) ?? _wakeInside.firstMatch(heard);
     if (named != null) {
       final command = named.group(1)!.trim();
       // Called by name with something new: the message that was waiting is no longer the subject
       if (command.isNotEmpty && parseMessageReply(command).$1 == MessageReply.none) _messageToConfirm = null;
-      return command;
+      return (text: command, named: true);
     }
     // On a call the one or two words are enough: "speaker", "mute", "end the call"
-    if (inCall && parseCallCommand(heard, named: false) != null) return heard;
+    if (inCall && parseCallCommand(heard, named: false) != null) return (text: heard, named: true);
     if (!_followupOpen) return null;
     final waiting = messageToConfirm;
     if (waiting != null && !waiting.needsText && parseMessageReply(heard).$1 == MessageReply.none) {
       return null; // somebody else talking while Jarvis waits for a yes or no
     }
-    return heard;
+    return (text: heard, named: false);
   }
 
   Future<void> _onPhrase(String heard, bool inCall) async {
     if (_disposed) return;
     _inCall = inCall;
+    if (_worker != null) return _heardWhileWorking(heard);
     if (dictating) {
       _typing = _typing.then((_) => _typePhrase(heard));
       return _typing;
     }
     if (!wakeWordEnabled || jarvisActive) return;
     final command = _commandIn(heard.trim(), inCall);
+    if (_wakeProcessing) return _heardWhileAnswering(command, heard.trim());
     if (command == null) return _showWakeIdle();
-    if (_wakeProcessing) {
-      if (command.isNotEmpty) _nextCommand = command; // asked while busy: do it next
-      return;
+    if (command.text.isEmpty) return _obey('');
+
+    // Called by name again: whatever was left hanging is dropped
+    final half = command.named ? '' : _half;
+    _forgetHalf();
+    final said = half.isEmpty ? command.text : attention.join(half, command.text);
+    final named = command.named || half.isNotEmpty;
+    if (!named && messageToConfirm?.needsText == true) {
+      return attention.soundsUnfinished(said) ? _waitForRest(said, overheard: false) : _obey(said); // the words of a message
     }
-    await _obey(command);
+    switch (attention.judge(said, named: named, asked: _jarvisAsked || awaitingVoiceReply, holding: _holding)) {
+      case Attention.holdOn:
+        _holdOn();
+      case Attention.resume:
+        await _keepTalking(asked: _jarvisAsked);
+        await NativeBridge.cue();
+      case Attention.goodbye:
+        _talkOver();
+      case Attention.nothing:
+        if (!_holding) unawaited(NativeBridge.pill('Listening', listening: true));
+      case Attention.unfinished:
+        _waitForRest(said, overheard: !named);
+      case Attention.command:
+        await _obey(said);
+      case Attention.unsure:
+        await _obey(said, overheard: true);
+    }
   }
 
-  Future<void> _obey(String command) async {
+  /// Something was said while the last question is still being answered.
+  void _heardWhileAnswering(({String text, bool named})? command, String heard) {
+    final adds = _addsToCurrent && command?.named != true;
+    _addsToCurrent = false;
+    final dropping = _dropAnswer;
+    if (adds && dropping != null && !dropping.isCompleted) {
+      switch (attention.judge(heard)) {
+        case Attention.nothing:
+          return;
+        case Attention.goodbye: // "never mind"
+          _nextCommand = null;
+        case Attention.holdOn:
+          _nextCommand = null;
+          _holding = true;
+        default:
+          _nextCommand = attention.join(_current, heard);
+      }
+      dropping.complete();
+    } else if (command != null && command.text.isNotEmpty) {
+      _nextCommand = command.text; // asked while busy: do it next
+    }
+  }
+
+  Future<void> _obey(String command, {bool overheard = false}) async {
+    freshen(); // off screen the lists may be minutes old
     _wakeProcessing = true;
     try {
       if (command.isEmpty) {
         wakeWordStatus = 'Listening';
         notifyListeners();
         _openFollowup(wakeFollowupWindow);
+        unawaited(NativeBridge.warmVoice());
         unawaited(NativeBridge.pill('Listening', listening: true));
         await NativeBridge.cue();
         return;
       }
+      final left = _wakeFollowupUntil?.difference(DateTime.now());
       _closeFollowup();
+      _addsToCurrent = false;
+      _current = command;
+      _currentSince = DateTime.now();
       wakeWordStatus = command;
       notifyListeners();
       unawaited(NativeBridge.pill(command));
@@ -1868,29 +2398,92 @@ class AppController extends ChangeNotifier {
       }
       if (messageToConfirm == null && jarvisExitCommand.hasMatch(low)) return;
 
-      final reply = await _spokenShortcut(command, emailReplies: false) ??
-          await sendChatMessage(command, speakReply: false, inCall: _inCall) ??
+      final reply = await _noteOrder(command) ??
+          await _spokenShortcut(command, emailReplies: false) ??
+          await sendChatMessage(command, speakReply: false, inCall: _inCall, overheard: overheard) ??
           _kBusyAnswer;
       if (dictating) return;
+      if (reply.isEmpty) {
+        // For somebody else in the room. After the second time, leave them to it.
+        if (_nextCommand != null || _holding) return;
+        if (++_notForMe < 2 && left != null && left > Duration.zero) {
+          _openFollowup(left);
+          unawaited(NativeBridge.pill('Listening', listening: true));
+        }
+        return;
+      }
+      _notForMe = 0;
       wakeWordStatus = reply;
       notifyListeners();
+      final asks = awaitingVoiceReply || reply.trimRight().endsWith('?');
       await _answerAloud(reply);
-      // Jarvis asked something back, so the answer shouldn't need "Hey Jarvis" again
-      if (awaitingVoiceReply || reply.endsWith('?')) _openFollowup(const Duration(seconds: 20));
+      if (_nextCommand == null) await _keepTalking(asked: asks);
     } catch (e) {
       wakeWordStatus = 'That failed: $e';
       notifyListeners();
       await _answerAloud("Sorry, that didn't work.");
     } finally {
       _wakeProcessing = false;
+      _currentSince = null;
       final next = _nextCommand;
       _nextCommand = null;
       if (next != null && wakeWordEnabled && !dictating && !_disposed) {
         unawaited(_obey(next));
-      } else if (!(_pillTimer?.isActive ?? false)) {
-        _showWakeIdle();
+      } else if (_holding) {
+        _holdOn();
+      } else if (!_followupOpen && !dictating) {
+        if (_closeMicAfterTalk && !(_pillTimer?.isActive ?? false)) {
+          _talkOver();
+        } else if (!(_pillTimer?.isActive ?? false)) {
+          _showWakeIdle();
+        }
       }
     }
+  }
+
+  /// "Read what I wrote", "give it a title", "close it" for the note dictated last or the one that is open.
+  /// Null when [command] is about something else.
+  Future<String?> _noteOrder(String command) async {
+    final order = DictationSession.orderIn(command);
+    if (order == null || messageToConfirm != null) return null;
+    final ended = _noteEndedAt;
+    final recent = ended != null && DateTime.now().difference(ended) < const Duration(minutes: 20);
+    final front = await NativeBridge.frontApp();
+    final onNote = front.isNotEmpty && (front == _noteApp || front.toLowerCase().contains('note'));
+    // "Read it" can just as well mean a mail
+    if (!onNote && !(recent && _aboutNote.hasMatch(command))) return null;
+    final shown = onNote ? (await NativeBridge.pageText() ?? '').trim() : '';
+    final page = shown.isNotEmpty ? shown : (recent ? _dictation.text.trim() : '');
+    switch (order) {
+      case ReadStep():
+        return page.isEmpty ? "I can't see any writing. Tap inside the note and ask me again." : page;
+      case CloseStep():
+        if (!onNote) return null;
+        await NativeBridge.closeEditor();
+        return 'Saved and closed.';
+      case TitleStep(:final title):
+        if (!onNote) return 'Open the note first, then I can give it a title.';
+        final name = title.isNotEmpty ? title : await _titleFor(page);
+        if (name.isEmpty) return 'What should I call it?';
+        return await NativeBridge.setNoteTitle(name) ? 'I called it $name.' : "I can't find the title box on this screen.";
+      default:
+        return null;
+    }
+  }
+
+  static final _aboutNote = RegExp(r'\b(?:typed?|wrote|written|write|notes?|dictated?|page)\b', caseSensitive: false);
+
+  Future<String> _titleFor(String page) async {
+    if (page.isEmpty) return '';
+    try {
+      for (final step in await api.decideDictation('give it a title', written: page, named: true)) {
+        final title = DictationSession.cleanTitle((step['text'] ?? '').toString());
+        if (step['do'] == 'title' && title.isNotEmpty) return title;
+      }
+    } catch (_) {
+      // Without the server, the opening words make a fair title
+    }
+    return DictationSession.titleFrom(page);
   }
 
   Future<void> _answerAloud(String reply) async {
@@ -1899,7 +2492,7 @@ class AppController extends ChangeNotifier {
     // The other person would hear it, so on a call Jarvis answers on screen
     await NativeBridge.cue();
     _pillTimer?.cancel();
-    _pillTimer = Timer(Duration(milliseconds: reply.length < 30 ? 1600 : 5000), _showWakeIdle);
+    _pillTimer = Timer(Duration(milliseconds: reply.length < 30 ? 1600 : 5000), _followupOpen ? _showWakeIdle : _talkOver);
   }
 
   // --- Dictation: speech typed into whatever app is open ---
@@ -1918,8 +2511,10 @@ class AppController extends ChangeNotifier {
       }
     }
     _closeFollowup();
+    _forgetHalf();
     _stopWakeAfterDictation = !wakeWasOn;
     _dictation = DictationSession();
+    _dictationPaused = false;
     _heldWords = '';
     dictating = true;
     wakeWordStatus = 'Typing what you say';
@@ -1937,11 +2532,15 @@ class AppController extends ChangeNotifier {
     _dictationTimer = Timer(const Duration(minutes: 2), () => unawaited(stopDictation()));
   }
 
-  Future<void> stopDictation() async {
+  /// [say]: what the Jarvis bar shows instead of the word count.
+  Future<void> stopDictation({String? say}) async {
     if (!dictating) return;
     dictating = false;
     _dictationTimer?.cancel();
+    _dictationPaused = false;
     final words = _dictation.wordCount;
+    _noteEndedAt = DateTime.now();
+    _noteApp = await NativeBridge.frontApp();
     if (_heldWords.trim().isNotEmpty) {
       // Never lose what was said just because no text box was open
       chatTurns.add(ChatTurn(
@@ -1954,30 +2553,38 @@ class AppController extends ChangeNotifier {
     }
     notifyListeners();
     await NativeBridge.setDictating(false);
-    unawaited(NativeBridge.pill('Typed $words ${words == 1 ? 'word' : 'words'}'));
+    unawaited(NativeBridge.pill(say ?? 'Typed $words ${words == 1 ? 'word' : 'words'}'));
     _pillTimer?.cancel();
     _pillTimer = Timer(const Duration(milliseconds: 1600), () => unawaited(NativeBridge.pill('')));
     await NativeBridge.cue();
-    if (_stopWakeAfterDictation) {
-      await toggleWakeWord(false, remember: false);
-    } else {
-      wakeWordStatus = _kWakeIdle;
-      notifyListeners();
-    }
+    // "Give it a title" often comes just after "stop typing"
+    if (_stopWakeAfterDictation) _closeMicAfterTalk = true;
+    if (!wakeWordEnabled) return;
+    _openFollowup(talkWindow);
+    wakeWordStatus = 'Listening';
+    notifyListeners();
   }
 
   Future<void> _typePhrase(String phrase) async {
     if (!dictating) return;
     _watchDictation();
-    final command = jarvisWakePhrase.firstMatch(phrase)?.group(1)?.trim() ?? '';
-    final steps = _dictation.handle(phrase);
-    // "Hey Jarvis, …" ends the typing and does what was asked
-    if (command.isNotEmpty && steps.whereType<StopStep>().isEmpty) {
-      await stopDictation();
-      if (wakeWordEnabled) await _obey(command);
-      return;
+    if (_dictationPaused) {
+      final called = jarvisWakePhrase.firstMatch(phrase);
+      final words = (called?.group(1) ?? phrase).trim();
+      final back = attention.judge(words, named: called != null, holding: true);
+      if (called == null && back != Attention.resume) return; // somebody else is being talked to
+      _dictationPaused = false;
+      unawaited(NativeBridge.pill('Typing what you say', listening: true));
+      await NativeBridge.cue();
+      if (words.isEmpty || back == Attention.resume) return;
+      return _doSteps(_dictation.handle('Jarvis, $words'));
     }
+    await _doSteps(_dictation.handle(phrase));
+  }
+
+  Future<void> _doSteps(List<DictationStep> steps) async {
     for (final step in steps) {
+      if (!dictating) return;
       switch (step) {
         case TypeStep(:final text):
           await _typeOrHold(text);
@@ -1991,8 +2598,86 @@ class AppController extends ChangeNotifier {
           }
         case StopStep():
           await stopDictation();
+        case PauseStep():
+          _dictationPaused = true;
+          _dictationTimer?.cancel();
+          _dictationTimer = Timer(const Duration(minutes: 10), () => unawaited(stopDictation()));
+          unawaited(NativeBridge.pill('Paused. Say "continue" to go on', listening: true));
+        case TitleStep(:final title):
+          await _giveTitle(title);
+        case ReadStep():
+          // What is really on the page, which may be more than was said just now
+          final page = ((await NativeBridge.pageText())?.trim() ?? '');
+          final text = page.isEmpty ? _dictation.text.trim() : page;
+          await NativeBridge.speakAndWait(text.isEmpty ? 'Nothing is written yet.' : text);
+          _watchDictation();
+        case CloseStep():
+          final nowhere = _heldWords.trim().isNotEmpty; // never typed: stopping keeps it in the chat
+          await stopDictation(say: nowhere ? null : 'Saved and closed');
+          if (!nowhere) await NativeBridge.closeEditor();
+        case OrderStep(:final order):
+          await _orderFromNote(order);
+        case UnsureStep(:final phrase, :final named):
+          await _doSteps(await _decide(phrase, named));
       }
     }
+  }
+
+  /// Asks the assistant whether [phrase] is writing or an order. Without an answer it is writing:
+  /// a line too many is easy to take back, a lost sentence is not.
+  Future<List<DictationStep>> _decide(String phrase, bool named) async {
+    unawaited(NativeBridge.pill(phrase, listening: true));
+    final List<Map<String, dynamic>> decided;
+    try {
+      decided = await api.decideDictation(phrase, written: _dictation.text, named: named);
+    } catch (_) {
+      return _dictation.alone(phrase, named: named);
+    }
+    return [
+      for (final step in decided)
+        ...switch ((step['do'], (step['text'] ?? '').toString())) {
+          ('title', final title) when title.isNotEmpty => [TitleStep(DictationSession.cleanTitle(title))],
+          ('rewrite', final page) when page.isNotEmpty => _dictation.rewrite(page),
+          ('undo', _) => _dictation.undo(),
+          ('close', _) => const [CloseStep()],
+          ('stop', _) => const [StopStep()],
+          ('read', _) => const [ReadStep()],
+          ('other', final order) => [OrderStep(order.isEmpty ? phrase : order)],
+          (_, final words) => _dictation.write(words.isEmpty ? phrase : words),
+        },
+    ];
+  }
+
+  Future<void> _giveTitle(String title) async {
+    if (title.isEmpty) return;
+    if (_heldWords.isEmpty && await NativeBridge.setNoteTitle(title)) {
+      unawaited(NativeBridge.pill('Title: $title', listening: true));
+      return;
+    }
+    // No title box here: the first line is where people put one
+    await _doSteps(_dictation.rewrite(_dictation.text.isEmpty ? '$title\n\n' : '$title\n\n${_dictation.text}'));
+  }
+
+  static final _sendNote = RegExp(
+      r"^(?:please )?(?:send|share|forward|text|whatsapp|message) (?:it|this|that|the note|this note|everything)(?: over)? to (.+?)(?: (?:on|via|by|through|with) (whatsapp|sms|text|message)s?)?[.!]*$",
+      caseSensitive: false);
+
+  /// An order about something else ends the typing. "Send this to Ama" takes the note along.
+  Future<void> _orderFromNote(String order) async {
+    final page = _dictation.text.trim();
+    await stopDictation();
+    final to = _sendNote.firstMatch(order);
+    if (to != null && page.isNotEmpty) {
+      final sms = (to.group(2) ?? 'whatsapp').toLowerCase() != 'whatsapp';
+      final result = await _runPhoneAction(
+          {'type': sms ? 'sms_draft' : 'whatsapp_draft', 'contact': to.group(1), 'phone': '', 'text': page});
+      final reply = _wordsFor(result);
+      addPhoneReply(reply);
+      await _answerAloud(reply);
+      if (awaitingVoiceReply) _openFollowup(const Duration(seconds: 20));
+      return;
+    }
+    if (wakeWordEnabled) await _obey(order);
   }
 
   Future<void> _typeOrHold(String text) async {
@@ -2042,8 +2727,12 @@ class AppController extends ChangeNotifier {
     _countdownTimer?.cancel();
     _periodicRefreshTimer?.cancel();
     _followupTimer?.cancel();
+    _halfTimer?.cancel();
     _pillTimer?.cancel();
     _dictationTimer?.cancel();
+    _eventTimer?.cancel();
+    desk.dispose();
+    opening.dispose();
     super.dispose();
   }
 }

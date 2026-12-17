@@ -339,6 +339,35 @@ CREATE TABLE IF NOT EXISTS tribal_owners (
 
 CREATE INDEX IF NOT EXISTS idx_tribal_topic ON tribal_owners(topic_key, mention_count);
 
+CREATE TABLE IF NOT EXISTS conversations (
+    thread_id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'team',
+    needs_answer INTEGER NOT NULL DEFAULT 0,
+    owner TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    via_group TEXT NOT NULL DEFAULT '',
+    people TEXT NOT NULL DEFAULT '[]',
+    last_name TEXT NOT NULL DEFAULT '',
+    last_role TEXT NOT NULL DEFAULT '',
+    last_text TEXT NOT NULL DEFAULT '',
+    last_message_id TEXT NOT NULL DEFAULT '',
+    last_at TEXT NOT NULL DEFAULT '',
+    open_message_id TEXT NOT NULL DEFAULT '',
+    waiting_since TEXT NOT NULL DEFAULT '',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    suggestion TEXT NOT NULL DEFAULT '',
+    urgency TEXT NOT NULL DEFAULT 'fyi',
+    is_vip INTEGER NOT NULL DEFAULT 0,
+    done_message_id TEXT NOT NULL DEFAULT '',
+    snoozed_until TEXT NOT NULL DEFAULT '',
+    alerted_message_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_last ON conversations(last_at);
+
 CREATE TABLE IF NOT EXISTS personal_tasks (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -1293,6 +1322,61 @@ class Database:
         async with self.conn.execute("SELECT * FROM commitments WHERE id = ?", (commitment_id,)) as cur:
             row = await cur.fetchone()
             return dict(row) if row else {}
+
+    # --- Conversations: one row per email thread, as the user sees it ---
+
+    _CONVERSATION_FIELDS = frozenset(
+        "subject state needs_answer owner client via_group people last_name last_role last_text last_message_id last_at "
+        "open_message_id waiting_since message_count title summary suggestion urgency is_vip done_message_id "
+        "snoozed_until alerted_message_id".split()
+    )
+
+    async def save_conversation(self, thread_id: str, **fields: Any) -> None:
+        """Creates the row or changes only the given fields."""
+        unknown = set(fields) - self._CONVERSATION_FIELDS
+        if unknown:
+            raise ValueError(f"unknown conversation fields: {sorted(unknown)}")
+        if isinstance(fields.get("people"), list):
+            fields["people"] = json.dumps(fields["people"], ensure_ascii=False)
+        fields["updated_at"] = utc_now_iso()
+        cols = list(fields)
+        await self.conn.execute(
+            f"INSERT INTO conversations (thread_id, {', '.join(cols)}) VALUES (?{', ?' * len(cols)}) "
+            f"ON CONFLICT(thread_id) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in cols)}",
+            (thread_id, *fields.values()),
+        )
+        await self.conn.commit()
+
+    @staticmethod
+    def _conversation(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        item["people"] = json.loads(item["people"] or "[]")
+        item["needs_answer"] = bool(item["needs_answer"])
+        item["is_vip"] = bool(item["is_vip"])
+        return item
+
+    async def get_conversation(self, thread_id: str) -> dict[str, Any] | None:
+        async with self.conn.execute("SELECT * FROM conversations WHERE thread_id = ?", (thread_id,)) as cur:
+            row = await cur.fetchone()
+            return self._conversation(row) if row else None
+
+    async def list_conversations(
+        self, *, states: tuple[str, ...] = (), since: str = "", search: str = "", limit: int = 60
+    ) -> list[dict[str, Any]]:
+        where, params = ["1 = 1"], []
+        if states:
+            where.append(f"state IN ({', '.join('?' * len(states))})")
+            params += states
+        if since:
+            where.append("last_at >= ?")
+            params.append(since)
+        for word in search.split()[:6]:
+            where.append("(subject || ' ' || people || ' ' || summary || ' ' || last_text) LIKE ?")
+            params.append(f"%{word}%")
+        async with self.conn.execute(
+            f"SELECT * FROM conversations WHERE {' AND '.join(where)} ORDER BY last_at DESC LIMIT ?", (*params, limit)
+        ) as cur:
+            return [self._conversation(r) for r in await cur.fetchall()]
 
     async def list_open_commitments(self, limit: int = 40) -> list[dict[str, Any]]:
         async with self.conn.execute(

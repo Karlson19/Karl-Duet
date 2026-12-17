@@ -202,5 +202,20 @@ async def test_api_fail_closed_auth_rest_endpoints_and_websocket(tmp_path: Path)
                 evt = ws.receive_json()
                 assert evt["type"] == "noc_alert"
                 assert evt["data"]["tier"] == "act_now"
+
+            # A phone that lost its connection hears what it missed, once, and nothing it already had
+            events.publish("monitor_down", {"name": "shop"})
+            with client.websocket_connect(
+                f"/api/ws?token=super-secret-flutter-token&ping=180&since={evt['id']}"
+            ) as ws:
+                assert ws.receive_json()["type"] == "connected"
+                late = ws.receive_json()
+                assert (late["type"], late["missed"]) == ("monitor_down", True)
+                events.publish("draft_ready", {})
+                assert ws.receive_json()["type"] == "draft_ready"
+
+            # Big answers travel compressed
+            big = client.get("/openapi.json", headers={"Accept-Encoding": "gzip"})
+            assert big.status_code != 200 or big.headers["content-encoding"] == "gzip"
     finally:
         await db.close()

@@ -49,19 +49,19 @@ class OpsColors {
     switch (category) {
       case 'noc_act_now':
       case 'act_now':
-        return 'ACT NOW';
+        return 'Act now';
       case 'noc_watch':
       case 'watch':
-        return 'WATCH';
+        return 'Worth watching';
       case 'noc_fyi':
       case 'fyi':
-        return 'FYI';
+        return 'Routine';
       case 'vip':
         return 'VIP';
       case 'human':
-        return 'HUMAN';
+        return 'Person';
       default:
-        return category.toUpperCase();
+        return category.replaceAll('_', ' ');
     }
   }
 
@@ -80,6 +80,9 @@ class OpsColors {
 }
 
 class OpsTheme {
+  /// Named everywhere, or buttons fall back to whatever font the phone maker chose.
+  static const _family = 'Roboto';
+
   static ThemeData dark() {
     const scheme = ColorScheme.dark(
       primary: OpsColors.accent,
@@ -115,6 +118,7 @@ class OpsTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
+          fontFamily: _family,
           color: OpsColors.inkDark,
           fontSize: 18,
           fontWeight: FontWeight.w600,
@@ -128,7 +132,7 @@ class OpsTheme {
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5, letterSpacing: -0.1),
+          textStyle: const TextStyle(fontFamily: _family, fontWeight: FontWeight.w600, fontSize: 13.5, letterSpacing: -0.1),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -137,7 +141,7 @@ class OpsTheme {
           side: const BorderSide(color: OpsColors.borderDark),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+          textStyle: const TextStyle(fontFamily: _family, fontWeight: FontWeight.w600, fontSize: 13),
         ),
       ),
       chipTheme: ChipThemeData(
@@ -145,7 +149,7 @@ class OpsTheme {
         selectedColor: OpsColors.accent.withValues(alpha: 0.14),
         side: const BorderSide(color: OpsColors.borderDark),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: OpsColors.inkDark),
+        labelStyle: const TextStyle(fontFamily: _family, fontSize: 12, fontWeight: FontWeight.w500, color: OpsColors.inkDark),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(
@@ -163,15 +167,16 @@ class OpsTheme {
             RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
           textStyle: WidgetStateProperty.all(
-            const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+            const TextStyle(fontFamily: _family, fontSize: 12.5, fontWeight: FontWeight.w600),
           ),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: OpsColors.surfaceElevatedDark,
-        hintStyle: const TextStyle(color: OpsColors.inkMutedDark, fontSize: 13.5),
-        labelStyle: const TextStyle(color: OpsColors.inkMutedDark, fontSize: 13),
+        hintStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedDark, fontSize: 13.5),
+        labelStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedDark, fontSize: 13),
+        helperStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedDark, fontSize: 13),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
           borderSide: const BorderSide(color: OpsColors.borderDark),
@@ -197,7 +202,7 @@ class OpsTheme {
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: OpsColors.surfaceElevatedDark,
-        contentTextStyle: const TextStyle(color: OpsColors.inkDark, fontSize: 13),
+        contentTextStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkDark, fontSize: 13),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
           side: const BorderSide(color: OpsColors.borderDark),
@@ -240,6 +245,7 @@ class OpsTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
+          fontFamily: _family,
           color: OpsColors.inkLight,
           fontSize: 18,
           fontWeight: FontWeight.w600,
@@ -253,7 +259,7 @@ class OpsTheme {
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+          textStyle: const TextStyle(fontFamily: _family, fontWeight: FontWeight.w600, fontSize: 13.5),
         ),
       ),
       switchTheme: SwitchThemeData(
@@ -270,7 +276,7 @@ class OpsTheme {
           side: const BorderSide(color: OpsColors.borderLight),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+          textStyle: const TextStyle(fontFamily: _family, fontWeight: FontWeight.w600, fontSize: 13),
         ),
       ),
       chipTheme: ChipThemeData(
@@ -278,11 +284,14 @@ class OpsTheme {
         selectedColor: const Color(0xFFB5492B).withValues(alpha: 0.12),
         side: const BorderSide(color: OpsColors.borderLight),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: OpsColors.inkLight),
+        labelStyle: const TextStyle(fontFamily: _family, fontSize: 12, fontWeight: FontWeight.w500, color: OpsColors.inkLight),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: OpsColors.surfaceElevatedLight,
+        hintStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedLight, fontSize: 13.5),
+        labelStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedLight, fontSize: 13),
+        helperStyle: const TextStyle(fontFamily: _family, color: OpsColors.inkMutedLight, fontSize: 13),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
           borderSide: const BorderSide(color: OpsColors.borderLight),
@@ -298,6 +307,12 @@ class OpsTheme {
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       ),
       dividerTheme: const DividerThemeData(color: OpsColors.borderLight, thickness: 1, space: 1),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: OpsColors.inkLight,
+        contentTextStyle: const TextStyle(fontFamily: _family, color: OpsColors.bgLight, fontSize: 13),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
     );
   }
 
@@ -338,10 +353,10 @@ class OpsTheme {
         letterSpacing: -0.15,
       ),
       bodyLarge: TextStyle(color: ink, fontSize: 15, height: 1.48, letterSpacing: 0),
-      bodyMedium: TextStyle(color: ink, fontSize: 13.5, height: 1.45, letterSpacing: 0),
-      bodySmall: TextStyle(color: muted, fontSize: 12, height: 1.4, letterSpacing: 0.1),
-      labelMedium: TextStyle(color: muted, fontSize: 11.5, fontWeight: FontWeight.w600, letterSpacing: 0.3),
-      labelSmall: TextStyle(color: muted, fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.5),
+      bodyMedium: TextStyle(color: ink, fontSize: 14, height: 1.45, letterSpacing: 0),
+      bodySmall: TextStyle(color: muted, fontSize: 13, height: 1.4, letterSpacing: 0),
+      labelMedium: TextStyle(color: muted, fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0),
+      labelSmall: TextStyle(color: muted, fontSize: 12, fontWeight: FontWeight.w600, letterSpacing: 0),
     );
   }
 }

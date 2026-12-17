@@ -167,7 +167,7 @@ async def test_stale_draft_cleanup_handles_manual_reply_and_age() -> None:
             ("a_stale", "t_stale", "d_stale", old_iso),
             ("a_fresh", "t_fresh", "d_fresh", fresh_iso),
         ]:
-            mail.drafts[did] = {"thread_id": tid}
+            mail.drafts[did] = {"thread_id": tid, "body": "Draft"}
             await db.create_pending_action(
                 PendingAction(
                     id=aid,

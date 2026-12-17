@@ -257,6 +257,7 @@ class EmailBotRunner:
                     await self.pipeline.check_due_ops_deadlines()
                     await self.pipeline.check_due_personal_tasks()
                     await self.pipeline.check_sla_silence_escalations()
+                    await self.pipeline.desk.check_waiting_clients()
                     last_monitor_check = now_mono
 
                 if now_mono - last_commitment_check >= 180.0:
@@ -289,6 +290,9 @@ class EmailBotRunner:
             port=self.settings.api_port,
             log_level="warning",
             access_log=False,
+            # The event stream sends its own signs of life, as often as the phone asks for. Uvicorn's
+            # would come every 20 seconds on top and keep a phone's mobile radio awake day and night.
+            ws_ping_interval=None,
         )
         server = uvicorn.Server(cfg)
         # Prevent uvicorn from overriding our main signal handlers
@@ -346,6 +350,9 @@ class EmailBotRunner:
                 await self.pipeline.maybe_send_scheduled_morning_brief()
                 await self.pipeline.maybe_send_scheduled_weekly_digest()
                 return
+
+            # Once, after an upgrade: read the conversations from before the mail desk existed
+            self._catch_up = asyncio.create_task(self.pipeline.desk.catch_up(), name="mail-catch-up")
 
             tasks = [
                 asyncio.create_task(self._poll_loop(), name="gmail-poller"),

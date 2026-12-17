@@ -21,8 +21,8 @@ void main() {
       };
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: ConnectionsCard(api: server.api()))));
     await tester.pumpAndSettle();
-    expect(find.text('CONNECTED'), findsOneWidget);
-    expect(find.text('Enable API'), findsOneWidget);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(find.text('Switch it on at Google'), findsOneWidget);
     expect(find.textContaining('Calendar API switched on'), findsOneWidget);
 
     server.listReply = {
@@ -30,8 +30,8 @@ void main() {
         {'id': 'calendar', 'name': 'Google Calendar', 'description': 'Meetings', 'status': 'not_connected'},
       ],
     };
-    await tester.tap(find.byTooltip('Check again'));
+    await tester.tap(find.text('Check again').last);
     await tester.pumpAndSettle();
-    expect(find.widgetWithText(FilledButton, 'Connect'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, 'Connect'), findsOneWidget);
   });
 }
