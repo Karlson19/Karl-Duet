@@ -7,6 +7,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
@@ -19,7 +20,8 @@ import android.view.accessibility.AccessibilityWindowInfo
  */
 class JarvisScreen(private val hands: JarvisHands) {
 
-    private class Item(val node: AccessibilityNodeInfo, val kind: String, val label: String)
+    /** [caption]: the name comes from the words beside it, not from the button itself. */
+    private class Item(val node: AccessibilityNodeInfo, val kind: String, val label: String, val caption: Boolean = false)
 
     private var items: List<Item> = emptyList()
     private var pkg = ""
@@ -44,6 +46,8 @@ class JarvisScreen(private val hands: JarvisHands) {
 
         /** Pressing Enter in a search or address box looks something up; in a chat it sends. */
         private val LOOKUP = Regex("search|find|where|destination|pick ?up|drop ?off|address|location|\\bto\\b|\\bfrom\\b|\\burl\\b|city|place", RegexOption.IGNORE_CASE)
+
+        private val CONTROL = Regex("button|btn|capture|shutter|(^|_)(send|search|flip|close|back|next|play|tab|icon|menu|camera)($|_)", RegexOption.IGNORE_CASE)
 
         fun offLimits(pkg: String) = OFF_LIMITS.containsMatchIn(pkg)
 
@@ -74,6 +78,15 @@ class JarvisScreen(private val hands: JarvisHands) {
         val budget = intArrayOf(MAX_NODES)
         val screen = Rect().also { active?.getBoundsInScreen(it) }
 
+        /** "bottom centre": what is known about a button without words, such as the shutter in Snapchat. */
+        fun place(box: Rect): String {
+            if (screen.isEmpty) return ""
+            val x = box.exactCenterX() / screen.width()
+            val y = box.exactCenterY() / screen.height()
+            return (if (y < 0.33f) "top" else if (y > 0.67f) "bottom" else "middle") + " " +
+                (if (x < 0.33f) "left" else if (x > 0.67f) "right" else "centre")
+        }
+
         fun add(node: AccessibilityNodeInfo, kind: String, label: String, value: String = "") {
             if (found.size >= MAX_ITEMS) return
             val state = listOfNotNull(
@@ -88,9 +101,14 @@ class JarvisScreen(private val hands: JarvisHands) {
                 put("label", label.take(140))
                 if (value.isNotEmpty()) put("value", value.take(200))
                 if (state.isNotEmpty()) put("state", state)
+                // Tabs along the bottom too: one of them may only say "Notifications on another account"
+                val box = Rect().also(node::getBoundsInScreen)
+                val tab = kind == "button" && !screen.isEmpty && box.exactCenterY() > screen.height() * 0.88f
+                if (label.isEmpty() || tab) place(box).takeIf(String::isNotEmpty)?.let { put("at", it) }
             })
             found.add(Item(node, kind, label))
         }
+
 
         fun walk(node: AccessibilityNodeInfo, insideButton: Boolean) {
             if (budget[0]-- <= 0) return
@@ -117,11 +135,30 @@ class JarvisScreen(private val hands: JarvisHands) {
                     }
                     node.isScrollable -> add(node, "scroll", own)
                     !inside && own.isNotEmpty() -> add(node, "text", own)
+                    // Snapchat marks nothing as a button; the name of the part still says what it is for
+                    !inside && CONTROL.containsMatchIn(node.viewIdResourceName.orEmpty().substringAfterLast('/')) ->
+                        add(node, "button", idName(node))
                 }
             }
             for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, inside) }
         }
         roots.forEach { walk(it, false) }
+        // "Flip Camera" in Snapchat is loose text beside an icon without a name; pressing the text does nothing
+        val boxes = found.map { Rect().also(it.node::getBoundsInScreen) }
+        val taken = HashSet<Int>()
+        for (b in found.indices) {
+            if (found[b].kind != "button" || found[b].label.isNotEmpty()) continue
+            val icon = boxes[b]
+            fun gap(t: Int) = maxOf(boxes[t].left - icon.right, icon.left - boxes[t].right, 0)
+            val t = found.indices.filter { t ->
+                val says = found[t].label
+                found[t].kind == "text" && t !in taken && says.length in 2..24 && says.any(Char::isLetter) &&
+                    boxes[t].centerY() in icon.top..icon.bottom && gap(t) < icon.width()
+            }.minByOrNull(::gap) ?: continue
+            taken.add(t)
+            found[b] = Item(found[b].node, "button", found[t].label, caption = true)
+            out[b] = out[b] + ("label" to found[t].label) - "at"
+        }
         items = found
         return mapOf(
             "app" to appName(pkg), "package" to pkg, "items" to out,
@@ -135,7 +172,7 @@ class JarvisScreen(private val hands: JarvisHands) {
 
     /** A button's own words, or those of the plain text inside it. */
     private fun words(node: AccessibilityNodeInfo): String {
-        own(node).takeIf(String::isNotEmpty)?.let { return it }
+        own(node).takeIf(String::isNotEmpty)?.let { return named(node, it) }
         val parts = LinkedHashSet<String>()
         fun gather(n: AccessibilityNodeInfo, depth: Int) {
             for (i in 0 until n.childCount) {
@@ -147,6 +184,22 @@ class JarvisScreen(private val hands: JarvisHands) {
         }
         gather(node, 0)
         return parts.joinToString(", ")
+    }
+
+    /**
+     * A tab with news describes only the news: WhatsApp's "You" calls itself "Notifications on another account".
+     * The one word you can see on it is its name, so that comes first.
+     */
+    private fun named(node: AccessibilityNodeInfo, described: String): String {
+        if (node.contentDescription.isNullOrBlank()) return described
+        val seen = LinkedHashSet<String>()
+        fun gather(n: AccessibilityNodeInfo, depth: Int) {
+            n.text?.toString()?.trim()?.takeIf(String::isNotEmpty)?.let(seen::add)
+            if (depth < 5) for (i in 0 until n.childCount) n.getChild(i)?.takeIf { !it.isClickable }?.let { gather(it, depth + 1) }
+        }
+        gather(node, 0)
+        val name = seen.singleOrNull { it.length <= 24 && it.count(Char::isLetter) >= 2 } ?: return described
+        return if (described.contains(name, ignoreCase = true)) described else "$name, $described"
     }
 
     /** "com.app:id/send_button" says what an icon without words is for. */
@@ -192,17 +245,24 @@ class JarvisScreen(private val hands: JarvisHands) {
         val now = hands.rootInActiveWindow?.packageName?.toString() ?: ""
         if (now.isNotEmpty() && offLimits(now)) return done("stop", "I don't work money, password or permission screens. That part is yours.")
         if (item != null && now != pkg) return done("same", "the app changed before I could press")
+        Log.i("JarvisScreen", "${step["do"]} $id${if (yes) " after a yes" else ""}")
         val before = signatureOf(item)
         return when (step["do"]) {
-            "tap" -> {
+            "tap", "hold" -> {
                 item ?: return done("failed", "it is no longer there")
                 if (item.kind == "password") return done("stop", "Type your password yourself, then tell me to carry on.")
                 if (!item.node.refresh()) return done("same", "it is no longer there")
                 // The user said yes to these words, so they must still be the words on the button
                 val says = words(item.node).ifEmpty { idName(item.node) }
-                if (says != item.label && (yes || needsYes(says))) return done("same", "it now says \"${says.take(80)}\"")
+                if (!item.caption && says != item.label && (yes || needsYes(says))) return done("same", "it now says \"${says.take(80)}\"")
                 val label = item.label.ifEmpty { "a button without a name" }
-                if (!yes && (step["commits"] == true || item.label.isEmpty() || needsYes(item.label))) return done("ask", label)
+                // Letting go of a voice note sends it
+                val sends = step["do"] == "hold" && Regex("voice|micro|record", RegexOption.IGNORE_CASE).containsMatchIn(item.label)
+                if (!yes && (step["commits"] == true || sends || item.label.isEmpty() || needsYes(item.label))) return done("ask", label)
+                if (step["do"] == "hold") {
+                    val held = item.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) || touch(item.node, 900)
+                    return if (held) after(before) else done("failed", "it would not press")
+                }
                 val ok = if (step["hard"] == true) touch(item.node) else hands.click(item.node) || touch(item.node)
                 if (!ok) done("failed", "it would not press") else after(before)
             }
@@ -231,9 +291,15 @@ class JarvisScreen(private val hands: JarvisHands) {
             }
             "scroll_down", "scroll_up" -> {
                 val forward = step["do"] == "scroll_down"
-                val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                val ok = item?.takeIf { it.node.isScrollable }?.node?.performAction(action) ?: hands.scroll(forward)
+                val inside = item?.node?.takeIf { it.isScrollable }
+                val ok = inside != null && hands.scroll(forward, inside) || hands.scroll(forward) || swipe(if (forward) "up" else "down")
                 if (ok) after(before) else done("same", "there is no more to scroll")
+            }
+            "swipe_left", "swipe_right", "swipe_up", "swipe_down" ->
+                if (swipe(step["do"].toString().removePrefix("swipe_"))) after(before) else done("failed", "it would not swipe")
+            "home" -> {
+                hands.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                done("changed", "")
             }
             "back" -> {
                 hands.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -257,17 +323,38 @@ class JarvisScreen(private val hands: JarvisHands) {
 
     private fun after(before: String): Map<String, Any> = done(if (settle(before)) "changed" else "same", "")
 
-    private fun done(result: String, note: String): Map<String, Any> = mapOf("result" to result, "note" to note)
+    private fun done(result: String, note: String): Map<String, Any> {
+        Log.i("JarvisScreen", result) // never what is on the screen
+        return mapOf("result" to result, "note" to note)
+    }
 
     /** A real touch in the middle of it, for apps that ignore the polite way. */
-    private fun touch(node: AccessibilityNodeInfo): Boolean {
+    private fun touch(node: AccessibilityNodeInfo, forMs: Long = 60): Boolean {
         val box = Rect().also(node::getBoundsInScreen)
-        if (box.isEmpty) return false
-        val path = Path().apply { moveTo(box.exactCenterX(), box.exactCenterY()) }
-        return hands.dispatchGesture(
-            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 60)).build(), null, null
-        )
+        return !box.isEmpty && touch(box.exactCenterX(), box.exactCenterY(), forMs)
     }
+
+    private fun touch(x: Float, y: Float, forMs: Long = 60): Boolean = draw(Path().apply { moveTo(x, y) }, forMs)
+
+    /** Moves a finger across most of the screen, clear of the edges that Android keeps for itself. */
+    private fun swipe(way: String): Boolean {
+        val box = Rect().also { hands.rootInActiveWindow?.getBoundsInScreen(it) }
+        if (box.isEmpty) return false
+        fun x(part: Float) = box.left + box.width() * part
+        fun y(part: Float) = box.top + box.height() * part
+        val path = Path()
+        when (way) {
+            "left" -> { path.moveTo(x(0.85f), y(0.5f)); path.lineTo(x(0.15f), y(0.5f)) }
+            "right" -> { path.moveTo(x(0.15f), y(0.5f)); path.lineTo(x(0.85f), y(0.5f)) }
+            "up" -> { path.moveTo(x(0.5f), y(0.72f)); path.lineTo(x(0.5f), y(0.25f)) }
+            else -> { path.moveTo(x(0.5f), y(0.28f)); path.lineTo(x(0.5f), y(0.75f)) }
+        }
+        return draw(path, 220)
+    }
+
+    private fun draw(path: Path, forMs: Long): Boolean = hands.dispatchGesture(
+        GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, forMs)).build(), null, null
+    )
 
     // --- Notes ---------------------------------------------------------------------------------------
 
@@ -277,6 +364,8 @@ class JarvisScreen(private val hands: JarvisHands) {
         val named = Regex("\\b(title|subject|heading)\\b", RegexOption.IGNORE_CASE)
         fun field() = items.firstOrNull { it.kind == "field" && (named.containsMatchIn(it.label) || named.containsMatchIn(idName(it.node))) }
         var at = field()
+        // Where the text is, before the title box covers it
+        val writing = items.firstOrNull { it.kind == "field" && it !== at }?.let { Rect().also(it.node::getBoundsInScreen) }
         if (at == null) {
             // Samsung Notes folds the title away once there is text: pressing it brings the box back
             val fold = items.firstOrNull { it.kind != "scroll" && (named.containsMatchIn(it.label) || named.containsMatchIn(idName(it.node))) } ?: return false
@@ -290,7 +379,21 @@ class JarvisScreen(private val hands: JarvisHands) {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, title)
         })
         body?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (ok && body == null) backToText(at.node, writing)
         return ok
+    }
+
+    /** Out of the title box, so the next words land in the text: with "next" as on a keyboard, else with a tap on the text. */
+    private fun backToText(title: AccessibilityNodeInfo, writing: Rect?) {
+        fun inTitle() = title.refresh() && title.isFocused && title.isVisibleToUser
+        if (Build.VERSION.SDK_INT >= 30) {
+            title.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            SystemClock.sleep(400)
+            if (!inTitle()) return
+        }
+        if (writing == null || writing.height() < 80) return
+        touch(writing.exactCenterX(), writing.bottom - writing.height() * 0.15f)
+        SystemClock.sleep(400)
     }
 
     /** Leaves the editor the way a person does, so the app saves, then goes home. Never discards. */

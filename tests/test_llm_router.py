@@ -14,7 +14,8 @@ from emailbot.config import Settings
 from emailbot.db import Database, utc_now_iso
 from emailbot.llm.models import VipAckAnalysis
 from emailbot.llm.openrouter_catalog import CACHE_KV_KEY, rank_free_models
-from emailbot.llm.router import FreeLLMRouter, ModelTarget
+from emailbot.engine.autopilot import PhoneStep
+from emailbot.llm.router import FreeLLMRouter, ModelTarget, _cooldown_seconds_for_rate_limit
 
 
 def _fake_response(content: str) -> Any:
@@ -187,5 +188,41 @@ async def test_router_falls_back_to_ollama_when_all_cloud_rate_limited() -> None
         )
         assert res.provider == "ollama"
         assert res.model == "qwen2.5:7b"
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize(
+    ("said", "secs"),
+    [
+        ("Rate limit reached on tokens per minute (TPM). Please try again in 620ms.", 2),  # once read as 620 minutes
+        ("Please try again in 7.66s. Need more tokens?", 9),
+        ("Please try again in 2m59.56s.", 181),
+        ("Rate limit reached on tokens per day (TPD). Please try again in 9m1s.", 3600),
+        ("Too many requests", 60),
+    ],
+)
+def test_a_resting_ai_is_back_when_it_says_so(said: str, secs: int) -> None:
+    assert _cooldown_seconds_for_rate_limit(said) == secs
+
+
+@pytest.mark.asyncio
+async def test_a_voice_question_waits_the_few_seconds_until_an_ai_is_back() -> None:
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        settings = Settings(llm_provider_order="groq", groq_api_key="gsk_test", groq_models="m1")
+        asked: list[str] = []
+
+        async def create(**kw: Any) -> Any:
+            asked.append(kw["model"])
+            if len(asked) == 1:
+                raise RateLimitError("Please try again in 100ms.", response=_httpx_resp(429), body=None)
+            return _fake_response('{"do": "done", "say": "Opened."}')
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        router = FreeLLMRouter(settings, db, client_factory=lambda target, timeout: client)
+        res = await router.generate_structured(system_prompt="s", user_prompt="u", response_model=PhoneStep, fast=True)
+        assert (res.data.say, asked) == ("Opened.", ["m1", "m1"])
     finally:
         await db.close()

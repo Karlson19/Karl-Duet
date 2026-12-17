@@ -336,6 +336,9 @@ async def test_the_mail_screen_sorts_and_hides() -> None:
         seen = await desk.detail("t1")
         assert seen["messages"][0]["name"] == "Ama" and seen["reply"] == {"message_id": "c", "to": CLIENT, "cc": [GROUP]}
         assert "No mail is waiting" not in "\n".join(await desk.for_chat("who is handling the bank?"))
+        # Mail to me that needs no answer once broke every question to Jarvis
+        await d.db.save_conversation("t2", needs_answer=False)
+        assert "Kofi" in "\n".join(await desk.for_chat("open the chat with Ama"))
 
 
 @pytest.mark.asyncio

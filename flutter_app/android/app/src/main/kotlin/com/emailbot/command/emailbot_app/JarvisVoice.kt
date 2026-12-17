@@ -44,7 +44,7 @@ class JarvisVoice(private val app: Context, private val onDone: (String) -> Unit
         private const val STEPS = 6
         /** With 3 it starts to misread: "76.4%" came out as "76.24%". */
         private const val FEWEST_STEPS = 4
-        private const val REST_MS = 5 * 60_000L
+        private const val REST_MS = 2 * 60_000L
         private const val KEEP_LOADED_MS = 10 * 60_000L
         private val END = FloatArray(0)
 
@@ -221,9 +221,14 @@ class JarvisVoice(private val app: Context, private val onDone: (String) -> Unit
                 pace < 0.4 && steps < STEPS -> steps++
             }
             prefs.edit().putInt("steps", steps).apply() // where the next start begins
-            // Once can be another app starting; twice in a row is the phone
-            behind = if (pace > 1 && steps == FEWEST_STEPS) behind + 1 else 0
-            if (behind >= 2) restUntil = SystemClock.elapsedRealtime() + REST_MS
+            // A short pause between sentences is nicer than two voices in one conversation, so only a phone
+            // that is far too slow, three times in a row, falls back to Android's own
+            behind = if (pace > 1.5 && steps == FEWEST_STEPS) behind + 1 else 0
+            if (behind >= 3) {
+                behind = 0
+                restUntil = SystemClock.elapsedRealtime() + REST_MS
+                Log.i(TAG, "too slow on this phone right now, Android's voice takes over for a while")
+            }
         }
         fresh = false
         if (piece.length < 60) ready[piece] = made

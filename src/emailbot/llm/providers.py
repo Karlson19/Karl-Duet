@@ -97,8 +97,9 @@ PRESETS: dict[str, ProviderPreset] = {
         label="NVIDIA NIM",
         base_url="https://integrate.api.nvidia.com/v1",
         signup_url="https://build.nvidia.com",
-        prefer=(r"openai/gpt-oss-120b", r"deepseek-ai/deepseek-v3", r"qwen/qwen3-235b", r"meta/llama-3\.3-70b-instruct", r"meta/llama-4"),
-        fallback_models=("meta/llama-3.3-70b-instruct",),
+        # Checked 17 Dec 2026: gpt-oss and Llama 3.3 are still listed or known, but answer 410 Gone
+        prefer=(r"z-ai/glm-.*flash", r"qwen/qwen4-35b", r"nvidia/nemotron-[\d.]+-lightning", r"moonshotai/kimi-k3"),
+        fallback_models=("z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"),
     ),
     "github": ProviderPreset(
         name="github",

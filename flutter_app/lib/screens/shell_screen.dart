@@ -192,7 +192,14 @@ class _ShellScreenState extends State<ShellScreen> {
           child: Icon(icon),
         );
     // The orb stays itself, in colour: it is the one thing here you can talk to
-    const orb = SizedBox.square(dimension: 24, child: OverflowBox(maxWidth: 38, maxHeight: 38, child: JarvisOrbGlyph(size: 38)));
+    final orb = SizedBox.square(
+      dimension: 24,
+      child: OverflowBox(
+        maxWidth: 38,
+        maxHeight: 38,
+        child: JarvisOrbGlyph(size: 38, phase: jarvisPhaseFromString(_c.talkPhase)),
+      ),
+    );
     final places = [
       ('Today', const Icon(Icons.wb_sunny_outlined), const Icon(Icons.wb_sunny_rounded)),
       ('Mail', counted(Icons.mail_outline_rounded, _c.mailBadge), counted(Icons.mail_rounded, _c.mailBadge)),

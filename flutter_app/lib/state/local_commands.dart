@@ -41,7 +41,8 @@ final _lead = RegExp(
     r"^(?:(?:please|can you|could you|will you|i want you to|i want to|i need to|let me|let's|just|now|then|and)\s+)+",
     caseSensitive: false);
 
-String _tidy(String spoken) => spoken
+/// Without "Hey Jarvis", "can you please" and the full stop.
+String tidy(String spoken) => spoken
     .replaceAll('’', "'")
     .replaceFirst(RegExp(r"^\s*(?:(?:hey|ok|okay)[\s,]+)?jarvis\b[\s,:.!?-]*", caseSensitive: false), '')
     .replaceFirst(RegExp(r'[\s.!?,]+$'), '')
@@ -69,7 +70,7 @@ final _decline = _whole('(?:decline|reject|ignore)(?: (?:it|the call|this call))
 /// On a call you can simply say "speaker". Ending it needs the word "call" (or "Jarvis" in front),
 /// because "hang up" is also something people say to each other.
 PhoneCommand? parseCallCommand(String spoken, {required bool named}) {
-  final t = _tidy(spoken).toLowerCase();
+  final t = tidy(spoken).toLowerCase();
   String? command;
   if (_speakerOff.hasMatch(t)) {
     command = 'speaker_off';
@@ -263,7 +264,7 @@ PhoneCommand? _message(String spoken) {
 
 /// The phone command in [spoken], or null when it is for the assistant.
 LocalCommand? parseLocalCommand(String spoken, {bool inCall = false}) {
-  final original = _tidy(spoken);
+  final original = tidy(spoken);
   final t = original.toLowerCase();
   if (t.isEmpty) return null;
 
@@ -333,7 +334,7 @@ final _change = RegExp(
 
 /// What [spoken] means right after Jarvis read a message back. For [MessageReply.change], the new words.
 (MessageReply, String) parseMessageReply(String spoken) {
-  final original = _tidy(spoken);
+  final original = tidy(spoken);
   final t = original.toLowerCase().replaceAll(',', '').replaceAll(RegExp(r'\s+'), ' ');
   if (_yes.hasMatch(t)) return (MessageReply.send, '');
   if (_no.hasMatch(t)) return (MessageReply.cancel, '');

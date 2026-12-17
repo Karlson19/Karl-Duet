@@ -16,6 +16,7 @@ import 'dictation.dart';
 import 'mail_desk.dart';
 import 'reply_round.dart';
 import 'local_commands.dart';
+import 'screen_orders.dart';
 
 const String _kPrefUrl = 'emailbot_base_url';
 const String _kPrefToken = 'emailbot_auth_token';
@@ -25,6 +26,7 @@ const String _kPrefAutoSpeak = 'karl_duet_tts_auto_speak';
 const String _kPrefWake = 'karl_duet_hey_jarvis';
 const String _kPrefRest = 'karl_duet_rest_with_screen';
 const String _kPrefScreen = 'karl_duet_screen_to_ai';
+const String _kPrefOpenEar = 'karl_duet_listen_on_open';
 
 const String _kCompileUrl = String.fromEnvironment(
   'EMAILBOT_URL',
@@ -120,6 +122,19 @@ class AppController extends ChangeNotifier {
   /// After you stop in the middle of a sentence, how long Jarvis waits for the rest.
   @visibleForTesting
   Duration restOfSentence = const Duration(milliseconds: 4500);
+
+  /// After the app is opened, how long you can talk without saying the name.
+  @visibleForTesting
+  Duration openWindow = const Duration(seconds: 20);
+
+  /// Whether opening the app is enough to be heard.
+  bool listenOnOpen = true;
+
+  /// The window is open only because the app was opened; nothing was said yet.
+  bool _justOpened = false;
+
+  /// The answer is being read aloud right now.
+  bool _answering = false;
 
   static const _askedWindow = Duration(seconds: 25);
   static const _holdWindow = Duration(minutes: 3);
@@ -254,6 +269,7 @@ class AppController extends ChangeNotifier {
     ttsAutoSpeak = prefs.getBool(_kPrefAutoSpeak) ?? false;
     _screenAllowed = prefs.getBool(_kPrefScreen) ?? false;
     restWithScreen = prefs.getBool(_kPrefRest) ?? false;
+    listenOnOpen = prefs.getBool(_kPrefOpenEar) ?? true;
 
     if (savedUrl != null && savedUrl.isNotEmpty) {
       api.baseUrl = savedUrl;
@@ -325,9 +341,11 @@ class AppController extends ChangeNotifier {
   void setOnScreen(bool value) {
     if (value == onScreen) return;
     onScreen = value;
+    if (!value && _justOpened) _talkOver(); // looked and left without a word
     if (!value || !initialized) return;
     _checkConnection();
     freshen();
+    unawaited(_hearOnOpen());
   }
 
   /// Looks again unless what is shown is only just loaded.
@@ -913,6 +931,12 @@ class AppController extends ChangeNotifier {
       _pendingSuggestionsExpiresAt = null;
     }
 
+    final inApp = await _orderForApp(trimmed, overheard: overheard);
+    if (inApp != null) {
+      if (speak && !dictating && inApp.isNotEmpty) NativeBridge.speak(inApp);
+      return inApp;
+    }
+
     final historyPayload = chatTurns.where((t) => !t.onPhone).map((t) => t.toHistoryJson()).toList();
     final asked = ChatTurn(role: 'user', text: trimmed);
     chatTurns.add(asked);
@@ -921,7 +945,7 @@ class AppController extends ChangeNotifier {
     final drop = _dropAnswer = Completer<void>();
 
     try {
-      final canOperate = phoneAbilities['hands'] == true;
+      final canOperate = await _handsOn();
       final onScreen = canOperate ? await NativeBridge.frontApp() : '';
       final resp = await Future.any<Map<String, dynamic>?>([
         api.chatWithAgent(trimmed, history: historyPayload, onScreen: onScreen, canOperate: canOperate, overheard: overheard),
@@ -1065,15 +1089,35 @@ class AppController extends ChangeNotifier {
           _askWho((action['type'] ?? '').toString());
           return 'Who should I message?';
         },
+      PhoneCommand(:final action) when action['type'] == 'press' => () => _pressNamed(action),
       PhoneCommand(:final action) => () async => _wordsFor(await _runPhoneAction(action)),
       StartDictation(:final app) => () => startDictation(app: app),
-      TypeWords(:final words) => () async => switch (await NativeBridge.typeText(words)) {
-            TypeResult.done => 'Typed.',
-            TypeResult.noField => 'Tap where you want it first, then ask me again.',
-            TypeResult.password => "I don't type into password boxes.",
-            TypeResult.noHands => _kNeedsHands,
-          },
+      TypeWords(:final words) => () => _typeWords(words),
     };
+  }
+
+  Future<String> _typeWords(String words) async {
+    switch (await NativeBridge.typeText(words)) {
+      case TypeResult.done:
+        return 'Typed.';
+      case TypeResult.password:
+        return "I don't type into password boxes.";
+      case TypeResult.noHands:
+        return _kNeedsHands;
+      case TypeResult.noField:
+        // No cursor yet: the message box on the screen is where it goes
+        if ((await NativeBridge.frontApp()).isEmpty) return 'Tap where you want it first, then ask me again.';
+        final done = await _work('Type "$words" in the box on this screen', const [], order: Write(words, send: false));
+        return done['message'] as String;
+    }
+  }
+
+  /// "Press new chat": the button by that name, or whatever the AI sees that it means.
+  Future<String> _pressNamed(Map<String, dynamic> action) async {
+    final result = await _runPhoneAction(action);
+    if (result['ok'] == true || !await _handsOn() || (await NativeBridge.frontApp()).isEmpty) return _wordsFor(result);
+    final done = await _work('Press ${action['label']}', const []);
+    return done['not_here'] == true ? _wordsFor(result) : done['message'] as String;
   }
 
   static const _kNeedsHands = 'Switch on Jarvis hands first. It is under System, Phone control.';
@@ -1145,6 +1189,68 @@ class AppController extends ChangeNotifier {
 
   // --- Working inside other apps ---
 
+  /// Whether Jarvis can work other apps. Android may switch his hands on after the app has started, so an
+  /// old "no" is asked again.
+  Future<bool> _handsOn() async {
+    if (phoneAbilities['hands'] != true) phoneAbilities = await NativeBridge.abilities();
+    return phoneAbilities['hands'] == true;
+  }
+
+  /// Opens an app, or does something in the one that is open. Null when [said] is for the assistant.
+  /// '' means it was most likely said to somebody else.
+  Future<String?> _orderForApp(String said, {required bool overheard}) async {
+    if (!await _handsOn()) return null;
+    if (_worker != null) return 'I am still busy with the last one. Say stop to end it.';
+    final installed = _installedApps ??= await NativeBridge.installedApps();
+    final both = openAndDo(said, installed);
+    final app = both == null ? await NativeBridge.frontApp() : '';
+    final goal = both?.then ?? said;
+
+    final asked = ChatTurn(role: 'user', text: said, onPhone: true);
+    Future<String> tell(Future<Map<String, dynamic>> Function() work) async {
+      chatTurns.add(asked);
+      phoneBusy = true;
+      notifyListeners();
+      try {
+        final result = await work();
+        final reply = (result['message'] ?? '').toString();
+        if (result['not_here'] == true || (overheard && result['ok'] != true && messageToConfirm == null && _jobAwaitingOk == null)) {
+          chatTurns.remove(asked);
+          return '';
+        }
+        addPhoneReply(reply);
+        return reply;
+      } finally {
+        phoneBusy = false;
+        notifyListeners();
+      }
+    }
+
+    Future<Map<String, dynamic>> open(String name) => NativeBridge.executeDeviceAction({'type': 'open_app', 'app': name});
+
+    if (both != null) {
+      return tell(() async {
+        final opened = await open(both.app);
+        if (opened['ok'] != true) return opened;
+        for (var i = 0; i < 25 && plain(await NativeBridge.frontApp()) != plain(both.app); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+        await NativeBridge.actOnScreen(const {'do': 'wait'}); // its first screen is still drawing
+        final done = await _work(goal, const [], order: quickOrder(goal, app: both.app), sure: !overheard);
+        return done['not_here'] == true ? {'ok': true, 'message': 'I opened ${both.app}.'} : done;
+      });
+    }
+
+    final order = app.isEmpty ? null : quickOrder(goal, app: app);
+    final name = appToOpen(said, installed, common: app.isEmpty);
+    if (name != null) return tell(() => open(name));
+    if (app.isEmpty || !(isForOpenApp(goal, app: app) || (order != null && order is! Press && order is! Find))) return null;
+    final earlier = chatTurns.where((t) => t.role == 'user').map((t) => t.text).toList();
+    final reply = await tell(() =>
+        _work(goal, earlier.skip(earlier.length > 3 ? earlier.length - 3 : 0).toList(), order: order, sure: !overheard));
+    return reply.isEmpty && !overheard ? null : reply;
+  }
+
   Autopilot? _worker;
   bool _screenAllowed = false;
   List<String>? _installedApps;
@@ -1170,24 +1276,26 @@ class AppController extends ChangeNotifier {
     };
   }
 
-  Future<String> _allowScreenAndWork(({String goal, List<String> earlier}) job) async {
-    _screenAllowed = true;
+  /// Whether the words on the screen may go to the server and its AI while Jarvis works inside an app.
+  bool get screenAllowed => _screenAllowed;
+
+  Future<void> setScreenAllowed(bool on) async {
+    _screenAllowed = on;
+    notifyListeners();
     try {
-      await (await SharedPreferences.getInstance()).setBool(_kPrefScreen, true);
+      await (await SharedPreferences.getInstance()).setBool(_kPrefScreen, on);
     } catch (_) {}
+  }
+
+  Future<String> _allowScreenAndWork(({String goal, List<String> earlier}) job) async {
+    await setScreenAllowed(true);
     return (await _work(job.goal, job.earlier))['message'] as String;
   }
 
-  Future<Map<String, dynamic>> _work(String goal, List<String> earlier) async {
+  /// Carries out [goal] on the screen: [order] at once when the words on the screen are enough, else with the AI.
+  Future<Map<String, dynamic>> _work(String goal, List<String> earlier, {ScreenOrder? order, bool sure = true}) async {
     Map<String, dynamic> say(bool ok, String message) => {'ok': ok, 'message': message, 'override_answer': true};
     if (_worker != null) return say(false, 'I am still busy with the last one. Say stop to end it.');
-    if (!_screenAllowed) {
-      _jobAwaitingOk = (goal: goal, earlier: earlier);
-      return say(
-          false,
-          'To work inside apps I send the words on the screen to your server and its AI while I work. '
-          'Never from password, bank or money apps. Is that okay?');
-    }
     final listenToo = !wakeWordEnabled && !jarvisActive; // so "stop" is heard while another app is open
     if (listenToo) await toggleWakeWord(true, remember: false);
     final worker = _worker = Autopilot(
@@ -1207,10 +1315,19 @@ class AppController extends ChangeNotifier {
     );
     _showWork('Working on it');
     try {
+      final quick = order == null ? null : await worker.quick(order, sure: sure);
+      if (quick != null) return say(quick.ok, quick.message);
+      if (!_screenAllowed) {
+        _jobAwaitingOk = (goal: goal, earlier: earlier);
+        return say(
+            false,
+            'For that I send the words on your screen to your AI while I work, never from bank or password screens. '
+            'Is that okay?');
+      }
       final done = await worker.run(earlier.isEmpty
           ? goal
           : '$goal\n(Said just before, for context: ${earlier.map((e) => '"$e"').join(', ')})');
-      return say(done.ok, done.message);
+      return {...say(done.ok, done.message), if (done.notHere) 'not_here': true};
     } finally {
       _worker = null;
       workingOn = null;
@@ -1266,7 +1383,7 @@ class AppController extends ChangeNotifier {
 
   Future<Map<String, dynamic>> _runPhoneAction(Map<String, dynamic> action) async {
     final job = _jobIn(action);
-    if (job != null && job.isNotEmpty && phoneAbilities['hands'] == true) {
+    if (job != null && job.isNotEmpty && await _handsOn()) {
       final earlier = ((action['earlier'] as List?) ?? const []).map((e) => e.toString()).toList();
       return _work(job, earlier);
     }
@@ -1870,7 +1987,7 @@ class AppController extends ChangeNotifier {
       jarvisPhase = 'idle';
       isRecordingVoice = false;
       if (!_disposed) notifyListeners();
-      _showWakeIdle();
+      _closeMicAfterTalk ? _talkOver() : _showWakeIdle();
     }
   }
 
@@ -2018,6 +2135,7 @@ class AppController extends ChangeNotifier {
     phoneAbilities = await NativeBridge.abilities();
     if (restWithScreen) await NativeBridge.setRestWithScreen(true);
     if (wake) await toggleWakeWord(true);
+    if (onScreen) await _hearOnOpen();
     await loadVoiceState();
     if (!_disposed) notifyListeners();
   }
@@ -2032,7 +2150,10 @@ class AppController extends ChangeNotifier {
     }
     // Ignore taps while a start or stop is still in flight
     if (_wakeToggleBusy) return wakeWordEnabled;
-    if (remember) unawaited(_rememberWake(enabled));
+    if (remember) {
+      unawaited(_rememberWake(enabled));
+      if (enabled) _closeMicAfterTalk = false;
+    }
     if (enabled == wakeWordEnabled) return true;
     _wakeToggleBusy = true;
     _wakeWanted = enabled;
@@ -2094,6 +2215,17 @@ class AppController extends ChangeNotifier {
 
   // --- A conversation: after the first "Hey Jarvis" you just talk ---
 
+  /// "Hey Jarvis" is on, not just the microphone for the talk that is going on.
+  bool get wakeWordStays => wakeWordEnabled && !_closeMicAfterTalk;
+
+  /// What the orb shows on every page: is he listening to you, working on it, or speaking?
+  String get talkPhase {
+    if (!wakeWordEnabled || jarvisActive) return 'idle';
+    if (_answering) return 'speaking';
+    if (_followupOpen) return 'listening';
+    return _wakeProcessing ? 'thinking' : 'idle';
+  }
+
   bool get _followupOpen {
     final until = _wakeFollowupUntil;
     return until != null && DateTime.now().isBefore(until);
@@ -2106,7 +2238,38 @@ class AppController extends ChangeNotifier {
     _followupTimer = Timer(window, _talkOver);
   }
 
+  /// Opening the app is like turning to somebody: for a moment you can just talk. It never asks for the
+  /// microphone by itself, and says nothing when it was not needed.
+  Future<void> _hearOnOpen() async {
+    bool free() =>
+        listenOnOpen && onScreen && !_disposed && !jarvisActive && !dictating && !_wakeProcessing && !_inCall && //
+        _worker == null && !_followupOpen && !_wakeToggleBusy;
+    if (!free() || await NativeBridge.musicPlaying()) return;
+    if (!wakeWordEnabled) {
+      if (phoneAbilities['mic'] != true || !free() || !await toggleWakeWord(true, remember: false)) return;
+      _closeMicAfterTalk = true;
+    }
+    if (!free()) return;
+    _openFollowup(openWindow);
+    _justOpened = true;
+    wakeWordStatus = 'Listening';
+    notifyListeners();
+    unawaited(NativeBridge.warmVoice());
+    unawaited(NativeBridge.pill('Listening', listening: true));
+  }
+
+  Future<void> setListenOnOpen(bool on) async {
+    listenOnOpen = on;
+    if (!on && _justOpened) _talkOver();
+    notifyListeners();
+    try {
+      await (await SharedPreferences.getInstance()).setBool(_kPrefOpenEar, on);
+    } catch (_) {}
+  }
+
   void _closeFollowup() {
+    _justOpened = false;
+    _playingIn = '';
     _followupTimer?.cancel();
     _wakeFollowupUntil = null;
     _holding = false;
@@ -2129,13 +2292,31 @@ class AppController extends ChangeNotifier {
     _half = '';
   }
 
+  /// The app in front while something plays: a video there, or a song. Then only orders about that app count,
+  /// because the words of a song are nobody's command.
+  String _playingIn = '';
+
+  bool _fitsWhilePlaying(String said) =>
+      _playingIn.isEmpty ||
+      said.trim().split(RegExp(r'\s+')).length <= 8 &&
+          (isForOpenApp(said, app: _playingIn) || quickOrder(said, app: _playingIn) != null);
+
   /// Jarvis has answered; you can simply go on. Not on a call, where somebody else is talking too, and not
-  /// over music, whose words are nobody's command.
+  /// over music, unless it comes with the app you are in.
   Future<void> _keepTalking({required bool asked}) async {
     if (!wakeWordEnabled || dictating || _worker != null || _disposed) return;
-    if (!asked && (_inCall || await NativeBridge.musicPlaying())) return _talkOver();
+    _playingIn = '';
+    if (!asked) {
+      if (_inCall) return _talkOver();
+      if (await NativeBridge.musicPlaying()) {
+        final app = onScreen ? '' : await NativeBridge.frontApp();
+        if (app.isEmpty) return _talkOver();
+        _playingIn = app;
+      }
+    }
     _pillTimer?.cancel();
-    _openFollowup(asked ? _askedWindow : talkWindow);
+    // With the app in front of you there is no hurry
+    _openFollowup(asked ? _askedWindow : (onScreen ? talkWindow * 2 : talkWindow));
     _jarvisAsked = asked;
     wakeWordStatus = 'Listening';
     notifyListeners();
@@ -2267,6 +2448,7 @@ class AppController extends ChangeNotifier {
     if (_holding) return; // it is somebody else's turn; don't show their words
     var shown = text;
     if (_followupOpen) {
+      if (_playingIn.isNotEmpty && !jarvisWakePhrase.hasMatch(text)) return; // a video that talks must not keep it open
       final asked = _jarvisAsked;
       _openFollowup(talkWindow); // still talking: don't let the window close on them
       _jarvisAsked = asked;
@@ -2323,6 +2505,7 @@ class AppController extends ChangeNotifier {
     _forgetHalf();
     final said = half.isEmpty ? command.text : attention.join(half, command.text);
     final named = command.named || half.isNotEmpty;
+    if (!named && !_fitsWhilePlaying(said)) return;
     if (!named && messageToConfirm?.needsText == true) {
       return attention.soundsUnfinished(said) ? _waitForRest(said, overheard: false) : _obey(said); // the words of a message
     }
@@ -2347,6 +2530,21 @@ class AppController extends ChangeNotifier {
 
   /// Something was said while the last question is still being answered.
   void _heardWhileAnswering(({String text, bool named})? command, String heard) {
+    // "Yes" before he has finished asking is still the answer. A message is only sent once it was read back
+    if (_jobAwaitingOk != null && Autopilot.isYes(heard) || awaitingVoiceReply && Autopilot.isNo(heard)) {
+      _nextCommand = heard;
+      unawaited(NativeBridge.stopSpeaking());
+      return;
+    }
+    // Called by name, told to stop, or given a clear order while he is reading the answer aloud: he stops
+    // talking and listens. The microphone hears him too, so his own words don't count
+    final order = attention.judge(heard) == Attention.command && !attention.isEcho(heard, wakeWordStatus);
+    if (_answering && (command?.named == true || _stopWork.hasMatch(heard) || order)) {
+      final next = command?.named == true ? command!.text : heard;
+      if (next.isNotEmpty && !_stopWork.hasMatch(next)) _nextCommand = next;
+      unawaited(NativeBridge.stopSpeaking());
+      return;
+    }
     final adds = _addsToCurrent && command?.named != true;
     _addsToCurrent = false;
     final dropping = _dropAnswer;
@@ -2413,18 +2611,22 @@ class AppController extends ChangeNotifier {
         return;
       }
       _notForMe = 0;
+      _answering = true;
       wakeWordStatus = reply;
       notifyListeners();
       final asks = awaitingVoiceReply || reply.trimRight().endsWith('?');
       await _answerAloud(reply);
+      _answering = false;
       if (_nextCommand == null) await _keepTalking(asked: asks);
     } catch (e) {
       wakeWordStatus = 'That failed: $e';
       notifyListeners();
       await _answerAloud("Sorry, that didn't work.");
     } finally {
+      _answering = false;
       _wakeProcessing = false;
       _currentSince = null;
+      if (!_disposed) notifyListeners();
       final next = _nextCommand;
       _nextCommand = null;
       if (next != null && wakeWordEnabled && !dictating && !_disposed) {
@@ -2499,8 +2701,7 @@ class AppController extends ChangeNotifier {
 
   Future<String> startDictation({String? app}) async {
     if (dictating) return 'Already typing what you say.';
-    phoneAbilities = await NativeBridge.abilities();
-    if (phoneAbilities['hands'] != true) return _kNeedsHands;
+    if (!await _handsOn()) return _kNeedsHands;
     final wakeWasOn = wakeWordEnabled;
     if (!wakeWasOn && !await toggleWakeWord(true, remember: false)) return wakeWordStatus;
     if (app != null) {
@@ -2608,7 +2809,9 @@ class AppController extends ChangeNotifier {
         case ReadStep():
           // What is really on the page, which may be more than was said just now
           final page = ((await NativeBridge.pageText())?.trim() ?? '');
-          final text = page.isEmpty ? _dictation.text.trim() : page;
+          final said = _dictation.text.trim();
+          // Much less than was said: the cursor is in some other box, like the title
+          final text = page.length * 2 < said.length ? said : page;
           await NativeBridge.speakAndWait(text.isEmpty ? 'Nothing is written yet.' : text);
           _watchDictation();
         case CloseStep():

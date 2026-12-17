@@ -440,10 +440,8 @@ class MailDesk:
         """Who is dealing with what, as context lines for a question."""
         now = utc_now()
         since = (now - timedelta(days=7)).isoformat(timespec="seconds")
-        rows = await self.p.db.list_conversations(since=since, limit=200)
-        groups = {"yours": [], "clients": [], "waiting": []}
-        for r in rows:
-            groups.get(self._section(r, now), []).append(r)
+        rows = await self._sorted_rows(now, since=since, limit=200)
+        groups = {k: [r for r in rows if r["section"] == k] for k in ("yours", "clients", "waiting")}
 
         def line(r: dict[str, Any]) -> str:
             since_then = parse_iso(r["waiting_since"])
@@ -480,17 +478,22 @@ class MailDesk:
         """Conversations for one tab of the Mail screen, with counts for all of them."""
         now = utc_now()
         since = (now - timedelta(days=14)).isoformat(timespec="seconds")
-        rows = await self.p.db.list_conversations(since="" if search else since, search=search, limit=400)
-        drafts = {a.thread_id: a.id for a in await self.p.db.list_open_pending_actions()}
-        for r in rows:
-            r["draft_id"] = drafts.get(r["thread_id"], "")
-            r["section"] = self._section(r, now)
+        rows = await self._sorted_rows(now, since="" if search else since, search=search, limit=400)
         counts = {k: sum(1 for r in rows if r["section"] == k) for k in ("yours", "clients", "waiting")}
         if not search and view != "all":
             rows = [r for r in rows if r["section"] == view]
             if view in ("yours", "clients"):
                 rows.sort(key=lambda r: ({"act_now": 0, "watch": 1}.get(r["urgency"], 2), r["waiting_since"]))
         return {"items": rows[:limit], "counts": counts}
+
+    async def _sorted_rows(self, now: datetime, **which: Any) -> list[dict[str, Any]]:
+        """Conversations with their open draft and the list each belongs to."""
+        rows = await self.p.db.list_conversations(**which)
+        drafts = {a.thread_id: a.id for a in await self.p.db.list_open_pending_actions()}
+        for r in rows:
+            r["draft_id"] = drafts.get(r["thread_id"], "")
+            r["section"] = self._section(r, now)
+        return rows
 
     @staticmethod
     def _section(row: dict[str, Any], now: datetime) -> str:

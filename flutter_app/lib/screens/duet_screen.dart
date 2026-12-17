@@ -207,7 +207,7 @@ class _VoiceStrip extends StatelessWidget {
     final c = controller;
     final theme = Theme.of(context);
     final muted = theme.textTheme.bodySmall!.color!;
-    final on = c.wakeWordEnabled;
+    final on = c.wakeWordStays;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 6, 8, 2),
       child: Row(
@@ -501,10 +501,10 @@ class _BigOrbState extends State<_BigOrb> {
                 scale: _down ? 0.96 : 1,
                 duration: const Duration(milliseconds: 140),
                 curve: easeOut,
-                child: Hero(tag: _hero, child: JarvisOrb(phase: JarvisPhase.idle, size: 108)),
+                child: Hero(tag: _hero, child: JarvisOrb(phase: jarvisPhaseFromString(widget.controller.talkPhase), size: 108)),
               ),
               Text(
-                'Tap to talk',
+                widget.controller.talkPhase == 'listening' ? 'Listening' : 'Tap to talk',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 13),
               ),
             ],

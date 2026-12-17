@@ -12,7 +12,7 @@ Built for high-volume operations inboxes, running **100% on free LLM tiers** and
 [![FastAPI](https://img.shields.io/badge/FastAPI-REST%20%2B%20WebSockets-009688?logo=fastapi&logoColor=white)](src/emailbot/api.py)
 [![Whisper Local STT](https://img.shields.io/badge/STT-faster--whisper%20%2B%20Silero%20VAD-E07352)](src/emailbot/llm/voice.py)
 [![Docker](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/Tests-631%20Passing-22C55E)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-243%20Passing-22C55E)](#running-tests)
 
 [Why Karl Duet](#why-karl-duet) · [Architecture](#architecture) · [Features](#features) · [Free LLM Pool](#10-provider-free-llm-failover-pool) · [5-Min Setup](#5-minute-quick-start) · [Mobile & Desktop App](#flutter-app-android--linux--web) · [Commands](#commands--api-reference)
 
@@ -250,7 +250,7 @@ Karl-Duet/
 │   ├── mail/                    # Gmail client, Stage-0 NOC parser, Attachments, WhatsApp formatter
 │   └── security/                # Prompt-injection sanitizer & local PII redactor
 ├── flutter_app/                 # Android, Linux & Web companion app (Siri-style Jarvis Orb)
-├── tests/                       # 231 backend unit, API, mail desk, attachment, connection, provider & regression tests
+├── tests/                       # 243 backend unit, API, mail desk, attachment, connection, provider & regression tests
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -262,9 +262,9 @@ Karl-Duet/
 ## Running Tests
 
 ```bash
-# Backend tests (231 tests: pipeline, mail desk, attachments, races, security, providers, connections, voice, API)
+# Backend tests (243 tests: pipeline, mail desk, attachments, races, security, providers, connections, voice, API)
 .venv/bin/pytest -v
 
-# Flutter analyzer & widget tests (400 tests: every screen at four sizes, mail flows, conversations, voice, connections)
+# Flutter analyzer & widget tests (455 tests: every screen at four sizes, mail flows, conversations, voice, connections)
 cd flutter_app && flutter analyze && flutter test
 ```

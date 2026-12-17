@@ -317,8 +317,7 @@ class JarvisActions(base: Context, private val host: Host) : ContextWrapper(base
             "notifications" -> hands.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
             "lock" -> hands.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
             "screenshot" -> hands.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
-            "scroll_down" -> hands.scroll(forward = true)
-            "scroll_up" -> hands.scroll(forward = false)
+            "scroll_down", "scroll_up" -> hands.screen.act(mapOf("do" to command))["result"] == "changed"
             else -> false
         }
         return if (ok) say(true, "Done.") else say(false, "I couldn't do that here.")

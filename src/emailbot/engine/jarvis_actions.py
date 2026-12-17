@@ -735,7 +735,7 @@ def _detect_call(raw: str, low: str) -> dict[str, Any] | None:
 
 def _detect_open_app(raw: str) -> dict[str, Any] | None:
     m = re.match(r"^(open|launch|start)\s+(?:up\s+)?([A-Za-z0-9][A-Za-z0-9 _.+-]{0,30})$", raw, re.IGNORECASE)
-    if not m:
+    if not m or re.search(r"\b(?:and|then)\b", m.group(2), re.IGNORECASE):  # "open Snapchat and take a picture"
         return None
     said = _clean_tail(m.group(2))
     bare = re.sub(r"^(?:the|my)\s+", "", said, flags=re.IGNORECASE)

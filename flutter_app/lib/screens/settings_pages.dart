@@ -44,7 +44,7 @@ class VoicePage extends StatelessWidget {
       return;
     }
     await controller.setRestWithScreen(ears == _Ears.screenOn);
-    if (!controller.wakeWordEnabled && !await controller.toggleWakeWord(true) && context.mounted) {
+    if (!controller.wakeWordStays && !await controller.toggleWakeWord(true) && context.mounted) {
       say(context, controller.wakeWordStatus);
     }
   }
@@ -58,7 +58,7 @@ class VoicePage extends StatelessWidget {
         final c = controller;
         final muted = theme.textTheme.bodyLarge?.copyWith(color: mutedOf(context), height: 1.45);
         final onPhone = c.phoneAbilities.isNotEmpty;
-        final ears = !c.wakeWordEnabled ? _Ears.called : (c.restWithScreen ? _Ears.screenOn : _Ears.always);
+        final ears = !c.wakeWordStays ? _Ears.called : (c.restWithScreen ? _Ears.screenOn : _Ears.always);
         return CalmPage(
           title: 'Voice and phone',
           children: [
@@ -121,6 +121,13 @@ class VoicePage extends StatelessWidget {
                 ],
               ),
             ),
+            if (onPhone)
+              SwitchRow(
+                title: 'Listen when I open the app',
+                detail: 'Just talk, without the name. After 20 quiet seconds it stops.',
+                value: c.listenOnOpen,
+                onChanged: c.setListenOnOpen,
+              ),
             const SizedBox(height: 8),
             Text(
               'Android shows the green dot whenever an app hears you, and no app can hide it. “Hey Google” escapes it '
@@ -140,6 +147,13 @@ class VoicePage extends StatelessWidget {
               const SectionTitle('What Jarvis may use'),
               const SizedBox(height: 8),
               PhoneSetup(controller: c),
+              SwitchRow(
+                title: 'See the screen inside apps',
+                detail: 'For bigger jobs, the words on the screen go to your server and its AI while he works. '
+                    'Never from bank, money or password screens.',
+                value: c.screenAllowed,
+                onChanged: c.setScreenAllowed,
+              ),
             ],
           ],
         );

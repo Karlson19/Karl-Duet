@@ -10,6 +10,9 @@ class Play {
   final List<Json> Function(Json step) results;
   List<String> lastHistory = const [];
   List<String> lastUserSaid = const [];
+
+  /// What the AI got to see, look by look.
+  final List<List<Object?>> shown = [];
   Json screen;
   Object? failWith;
   late final Autopilot pilot;
@@ -35,6 +38,7 @@ class Play {
       next: (goal, app, screen, history, userSaid) async {
         if (failWith != null) throw failWith!;
         lastHistory = List.of(history);
+        shown.add([for (final i in screen) i['label']]);
         lastUserSaid = List.of(userSaid);
         return steps[n < steps.length ? n++ : steps.length - 1];
       },
@@ -59,8 +63,57 @@ void main() {
     final play = Play([{'do': 'tap', 'id': 0, 'say': 'Opening search'}, done]);
     final r = await play.pilot.run('get me a ride');
     expect((r.ok, r.message), (true, 'Your driver is coming.'));
-    expect(play.lastHistory.single, 'tapped "Where to?" - the screen changed');
+    expect(play.lastHistory.single, 'tapped "Where to?" - the screen changed to: Where to?, Confirm order');
     expect(play.asked, isEmpty);
+  });
+
+  group('the same button again', () {
+    Json page(List<String> names) => {
+          'app': 'WhatsApp',
+          'items': [for (final (i, n) in names.indexed) {'id': i, 'kind': 'button', 'label': n}],
+        };
+
+    test('is not pressed after coming back from where it led', () async {
+      final home = page(['More options', 'You']), menu = page(['New group', 'Starred']), you = page(['Privacy']);
+      late final Play play;
+      play = Play([
+        {'do': 'tap', 'id': 0},
+        {'do': 'back', 'id': -1},
+        {'do': 'tap', 'id': 0}, // round in circles
+        {'do': 'tap', 'id': 1},
+        {'do': 'done', 'say': 'Here it is.'},
+      ], screen: home, results: (step) {
+        play.screen = step['do'] == 'back' ? home : (step['id'] == 0 ? menu : you);
+        return [{'result': 'changed'}];
+      });
+      expect((await play.pilot.run('open privacy')).message, 'Here it is.');
+      expect(play.acted.map((s) => '${s['do']} ${s['id']}'), ['tap 0', 'back -1', 'tap 1']);
+      expect(play.lastHistory.first, 'tapped "More options" - the screen changed to: New group, Starred');
+      expect(play.lastHistory[2], startsWith('did NOT press "More options" again'));
+      expect(play.shown[3], ['You']); // and it is no longer offered
+    });
+
+    test('is fine on one page, like "+" for three pizzas', () async {
+      final more = {'do': 'tap', 'id': 0};
+      final play = Play([more, more, more, done], screen: page(['+', 'Order']));
+      expect((await play.pilot.run('three pizzas')).ok, isTrue);
+      expect(play.acted, hasLength(3));
+    });
+
+    test('ends the search after a few rounds', () async {
+      final home = page(['Menu']), menu = page(['Help']);
+      late final Play play;
+      play = Play([
+        {'do': 'tap', 'id': 0},
+        {'do': 'back', 'id': -1},
+        {'do': 'tap', 'id': 0},
+      ], screen: home, results: (step) {
+        play.screen = step['do'] == 'back' ? home : menu;
+        return [{'result': 'changed'}];
+      });
+      expect((await play.pilot.run('open privacy')).message, startsWith("I can't find the way"));
+      expect(play.acted, hasLength(2));
+    });
   });
 
   group('a button that commits', () {

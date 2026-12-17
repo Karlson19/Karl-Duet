@@ -107,6 +107,13 @@ String join(String before, String now) {
   return '$a ${again ? words.skip(1).join(' ') : b}';
 }
 
+/// Did the microphone pick up Jarvis himself? [said] is what he is reading aloud.
+bool isEcho(String heard, String said) {
+  final his = _plain(said).split(' ').toSet();
+  final words = _plain(heard).split(' ').where((w) => w.length > 2).toList();
+  return words.isNotEmpty && words.where(his.contains).length >= words.length * 0.6;
+}
+
 // --- For Jarvis? ----------------------------------------------------------------------------------------
 
 /// Speech people use on an assistant, whoever else is in the room.

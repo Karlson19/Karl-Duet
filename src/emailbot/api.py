@@ -401,10 +401,17 @@ def create_api_app(
 
     @app.post("/api/chat", dependencies=[Depends(require_auth)])
     async def chat_with_agent(body: ChatRequest) -> dict[str, Any]:
-        return await pipeline.chat_with_agent(
-            body.message, history=body.history, on_screen=body.on_screen, can_operate=body.can_operate,
-            overheard=body.overheard,
-        )
+        try:
+            return await pipeline.chat_with_agent(
+                body.message, history=body.history, on_screen=body.on_screen, can_operate=body.can_operate,
+                overheard=body.overheard,
+            )
+        except AllLLMProvidersExhaustedError:
+            return {
+                "answer": "My AI has used up its free minutes for the moment. Ask me again in a minute. "
+                "Calls, messages, opening apps and typing still work.",
+                "highlights": [], "suggested_action": "none", "suggested_action_label": "", "device_action": None,
+            }
 
     @app.post("/api/dictation/decide", dependencies=[Depends(require_auth)])
     async def decide_dictation(body: DictationRequest) -> dict[str, Any]:

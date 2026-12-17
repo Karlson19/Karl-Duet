@@ -14,6 +14,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, TypeVar
 
 from openai import (
@@ -50,6 +51,7 @@ FAST_HEDGE_AFTER_S = 2.5  # no answer yet -> also ask the next provider, first g
 FAST_ATTEMPT_TIMEOUT_S = 10.0
 FAST_TOTAL_TIMEOUT_S = 25.0
 FAST_MAX_PARALLEL = 3
+FAST_WAIT_S = 12.0  # everyone is resting, but one of them is back this soon: wait for it instead of giving up
 FAST_SLOW_S = 6.0  # targets slower than this last time go to the back of the queue
 
 
@@ -106,13 +108,13 @@ def _cooldown_seconds_for_rate_limit(error_text: str) -> int:
     low = error_text.lower()
     if any(tok in low for tok in ("per day", "rpd", "tpd", "daily", "quota exceeded")):
         return 3600
-    match = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*(s|sec|m|min)", low)
+    # "620ms", "7.66s", "2m59.56s": the per-minute allowance is usually back within seconds
+    match = re.search(r"try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)[a-z]*\s*)+)", low)
     if match:
-        val = float(match.group(1))
-        unit = match.group(2)
-        secs = int(val * (60 if unit.startswith("m") else 1)) + 5
-        return max(30, min(secs, 3600))
-    return 90
+        unit_secs = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+        parts = re.findall(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", match.group(1))
+        return min(int(sum(float(n) * unit_secs[u] for n, u in parts)) + 2, 3600)
+    return 60
 
 
 ClientFactory = Callable[[ModelTarget, float], Any]
@@ -364,6 +366,14 @@ class FreeLLMRouter:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
 
+    async def _soonest_back(self, targets: list[ModelTarget]) -> float | None:
+        """Seconds until the first resting target can be asked again, when that is worth waiting for."""
+        ends = [end for t in targets if (end := await self.db.get_provider_cooldown(t.key)) is not None]
+        if not ends:
+            return None
+        rest = max(0.0, (min(ends) - datetime.now(timezone.utc)).total_seconds()) + 0.2
+        return rest if rest <= FAST_WAIT_S else None
+
     async def generate_structured(
         self,
         *,
@@ -397,6 +407,10 @@ class FreeLLMRouter:
         }
         if fast:
             result = await self._first_good_answer(self._fast_order(targets), **call)
+            if result is None and (rest := await self._soonest_back(targets)) is not None:
+                await asyncio.sleep(rest)
+                call["skipped_accounts"] = set()
+                result = await self._first_good_answer(self._fast_order(targets), **call)
             if result is not None:
                 return result
         else:

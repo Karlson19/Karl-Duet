@@ -1586,7 +1586,10 @@ class EmailPipeline:
                 lines.append(
                     f"  - [{item['risk'].upper()}] {item['person']} ({item['minutes_waiting']}m waiting) | {item['subject'][:55]}"
                 )
-        lines += await self.desk.for_chat(question)
+        try:
+            lines += await self.desk.for_chat(question)
+        except Exception as exc:  # one part that fails must not cost the whole answer
+            log.warning("chat_context_failed", error=repr(exc)[:200])
         if pending:
             lines.append(f"Open Pending Approvals/Countdowns ({len(pending)}):")
             for p in pending[:8]:
@@ -1818,9 +1821,9 @@ class EmailPipeline:
                 temperature=0.1,
                 fast=True,
             )
-            wrong = autopilot.check_step(res.data, shown)
+            wrong = autopilot.check_step(res.data, shown, goal=goal, app=app)
             if not wrong:
-                return {**res.data.model_dump(), "latency_ms": res.latency_ms}
+                return {**res.data.model_dump(exclude={"why"}), "latency_ms": res.latency_ms}
             steps_so_far.append(f"your last choice did not work: {wrong}")
         return {"do": "wait", "id": -1, "text": "", "submit": False, "say": "Looking again", "latency_ms": res.latency_ms}
 

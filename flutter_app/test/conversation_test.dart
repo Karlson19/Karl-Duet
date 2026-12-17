@@ -20,6 +20,13 @@ void main() {
   late String? page;
   late bool titleWorks;
 
+  /// Set: the next thing Jarvis says takes until this completes.
+  Completer<void>? speaking;
+
+  /// What is on the screen of the open app, and the steps the AI takes there.
+  late List<String> buttons;
+  late List<Map<String, dynamic>> aiSteps;
+
   /// What the server was asked, and what it answers.
   late List<Map<String, dynamic>> asked;
   late FutureOr<Map<String, dynamic>> Function(Map<String, dynamic> body) onChat;
@@ -52,6 +59,9 @@ void main() {
     front = 'Karl Duet';
     page = null;
     titleWorks = true;
+    buttons = ['Chats', 'Calls', 'Ama Mensah, 10:22, See you there'];
+    aiSteps = [];
+    speaking = null;
     onChat = (b) => {'answer': 'It dropped at eight.', 'suggested_action': 'none', 'highlights': <String>[]};
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
@@ -60,7 +70,13 @@ void main() {
           return 'ok';
         case 'speak':
           final id = (call.arguments as Map)['utteranceId'];
-          scheduleMicrotask(() => fromNative('onTtsDone', id));
+          final busy = speaking;
+          if (busy == null) {
+            scheduleMicrotask(() => fromNative('onTtsDone', id));
+          } else {
+            speaking = null;
+            unawaited(busy.future.then((_) => fromNative('onTtsDone', id)));
+          }
           return true;
         case 'abilities':
           return {'mic': true, 'hands': true};
@@ -74,6 +90,15 @@ void main() {
           return front;
         case 'pageText':
           return page;
+        case 'installedApps':
+          return ['Camera', 'Snapchat', 'WhatsApp'];
+        case 'readScreen':
+          return {
+            'app': front,
+            'items': [for (final (i, b) in buttons.indexed) {'id': i, 'kind': 'button', 'label': b}],
+          };
+        case 'actOnScreen':
+          return {'result': 'changed', 'note': ''};
         case 'setNoteTitle':
           return titleWorks;
         case 'getMicLevel':
@@ -100,6 +125,9 @@ void main() {
             asked.add(body);
             return http.Response(jsonEncode(await onChat(body)), 200);
           }
+          if (r.url.path == '/api/phone/step') {
+            return aiSteps.isEmpty ? http.Response('{"detail":"busy"}', 500) : http.Response(jsonEncode(aiSteps.removeAt(0)), 200);
+          }
           if (r.url.path == '/api/dictation/decide') {
             return http.Response(jsonEncode({'steps': [{'do': 'title', 'text': 'Telecel bind restart'}]}), 200);
           }
@@ -112,6 +140,183 @@ void main() {
     calls.clear();
     return c;
   }
+
+  group('inside another app', () {
+    List<String> pressed() => [
+          for (final c in calls.where((c) => c.method == 'actOnScreen'))
+            if ((c.arguments as Map)['do'] == 'tap') buttons[(c.arguments as Map)['id'] as int].split(',').first,
+        ];
+
+    test('orders go to that app, one after the other without the name, and never to the mail assistant', () async {
+      front = 'WhatsApp';
+      await listening();
+      await hear('Hey Jarvis, go to my calls');
+      await hear('open the chat with Ama');
+      expect(pressed(), ['Calls', 'Ama Mensah']);
+      expect(questions(), isEmpty);
+    });
+
+    test('questions for Jarvis still reach him', () async {
+      front = 'WhatsApp';
+      await listening();
+      await hear('Hey Jarvis, what happened with Telecel');
+      await hear('check my email');
+      expect(questions(), ['what happened with Telecel', 'check my email']);
+    });
+
+    test('what the screen does not answer goes to the AI, and what is no work at all comes back', () async {
+      front = 'WhatsApp';
+      await listening();
+      aiSteps = [
+        {'do': 'tap', 'id': 2, 'say': 'Opening the first chat'},
+        {'do': 'done', 'say': 'This is Ama.'},
+        {'do': 'not_here', 'say': ''},
+      ];
+      await hear('Hey Jarvis, open the first chat');
+      expect(spoken().single, endsWith('Is that okay?')); // the screen leaves the phone only after a yes
+      await hear('yes');
+      expect(pressed(), ['Ama Mensah']);
+      expect(spoken().last, 'This is Ama.');
+      await hear('Hey Jarvis, show me the score');
+      expect(questions(), ['show me the score']);
+    });
+
+    test('a yes counts before Jarvis has finished asking', () async {
+      front = 'WhatsApp';
+      await listening();
+      aiSteps = [{'do': 'done', 'say': 'This is Ama.'}];
+      speaking = Completer<void>(); // a long question, still being spoken
+      await hear('Hey Jarvis, open the first chat');
+      await hear('yes');
+      expect(calls.map((c) => c.method), contains('stopSpeaking'));
+      await settle();
+      expect(spoken().last, 'This is Ama.');
+    });
+
+    test('opens an app at once, and can do something in it', () async {
+      await listening();
+      front = '';
+      await hear('Hey Jarvis, open Snapchat');
+      expect(argOf('executeDeviceAction', 'app'), ['Snapchat']);
+      buttons = ['Camera Capture'];
+      front = 'Snapchat';
+      await hear('Hey Jarvis, open Snapchat and take a picture');
+      expect(pressed(), ['Camera Capture']);
+      expect(questions(), isEmpty);
+    });
+  });
+
+  group('opening the app', () {
+    Future<AppController> opened({bool wake = true, bool listen = true}) async {
+      final c = await listening();
+      if (!wake) await c.toggleWakeWord(false);
+      c
+        ..initialized = true
+        ..listenOnOpen = listen
+        ..phoneAbilities = const {'mic': true, 'hands': true}
+        ..onScreen = false;
+      calls.clear();
+      c.setOnScreen(true);
+      await settle();
+      return c;
+    }
+
+    List<String> mic() => [for (final c in calls) if (c.method.endsWith('WakeWord')) c.method];
+
+    test('is enough to be heard', () async {
+      final c = await opened();
+      expect(c.talkPhase, 'listening'); // the orb on every page shows it
+      await hear('what happened with Telecel');
+      expect(questions(), ['what happened with Telecel']);
+      expect(c.talkPhase, 'listening');
+      await hear("that's all, thanks");
+      expect(c.talkPhase, 'idle');
+    });
+
+    test('opens the microphone only for that moment when "Hey Jarvis" is off', () async {
+      final c = await opened(wake: false);
+      expect(mic(), ['startWakeWord']);
+      expect(c.wakeWordStays, isFalse); // the switch on the Jarvis page must not jump
+      await hear('what happened with Telecel');
+      expect(questions(), hasLength(1));
+      await hear("that's all, thanks");
+      expect(mic(), ['startWakeWord', 'stopWakeWord']);
+    });
+
+    test('and leaving without a word closes it again', () async {
+      final c = await opened(wake: false);
+      c.setOnScreen(false);
+      await settle();
+      expect(mic(), ['startWakeWord', 'stopWakeWord']);
+    });
+
+    test('stays quiet over music, or when the switch is off', () async {
+      await opened(wake: false, listen: false);
+      expect(mic(), isEmpty);
+      music = true;
+      await opened(wake: false);
+      expect(mic(), isEmpty);
+    });
+  });
+
+  group('while a video plays', () {
+    test('orders about the open app still need no name, but the words of the video are ignored', () async {
+      front = 'Snapchat';
+      music = true;
+      buttons = ['Flip Camera', 'Stories'];
+      final c = await listening();
+      c.onScreen = false;
+      await hear('Hey Jarvis, flip the camera');
+      await hear('give me one more reason to stay tonight');
+      await hear('go to stories');
+      expect(calls.where((c) => c.method == 'actOnScreen').map((c) => (c.arguments as Map)['id']), [0, 1]);
+      expect(questions(), isEmpty);
+    });
+
+    test('and music over the home screen ends the talk', () async {
+      front = '';
+      music = true;
+      final c = await listening();
+      c.onScreen = false;
+      await hear('Hey Jarvis, what happened with Telecel');
+      await hear('show me my alerts');
+      expect(questions(), hasLength(1));
+    });
+  });
+
+  group('while Jarvis is talking', () {
+    test('his name with a new order stops him and is done at once', () async {
+      await listening();
+      speaking = Completer<void>();
+      await hear('Hey Jarvis, what happened with Telecel');
+      await hear('Hey Jarvis, what about MTN');
+      expect(calls.map((c) => c.method), contains('stopSpeaking'));
+      expect(questions(), ['what happened with Telecel', 'what about MTN']);
+    });
+
+    test('a clear order needs no name, but his own words are not one', () async {
+      await listening();
+      onChat = (b) => {'answer': 'You can open the report or call Ama back.', 'suggested_action': 'none', 'highlights': <String>[]};
+      speaking = Completer<void>();
+      await hear('Hey Jarvis, what happened with Telecel');
+      await hear('open the report or call Ama'); // the microphone heard him
+      await hear('it is late already');
+      expect(calls.map((c) => c.method), isNot(contains('stopSpeaking')));
+      await hear('show me my alerts');
+      expect(calls.map((c) => c.method), contains('stopSpeaking'));
+      expect(questions(), ['what happened with Telecel', 'show me my alerts']);
+    });
+
+    test('"stop" only stops the talking; he keeps listening', () async {
+      await listening();
+      speaking = Completer<void>();
+      await hear('Hey Jarvis, what happened with Telecel');
+      await hear('stop');
+      expect(calls.map((c) => c.method), contains('stopSpeaking'));
+      await hear('what about MTN');
+      expect(questions(), ['what happened with Telecel', 'what about MTN']);
+    });
+  });
 
   group('after an answer', () {
     test('you can simply go on, without the name', () async {

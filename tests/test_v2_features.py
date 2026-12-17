@@ -405,7 +405,7 @@ async def test_v21_blast_stall_detector_rule_builder_escalations_and_weekly_dige
     )
 
     # 1. Test Live Blast Velocity & Stall Detection across 2 consecutive BLAST UPDATE emails
-    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
     blast_html_1 = """
     <div>jobid =&gt; bulk.999.20261215.01</div>
     <table>

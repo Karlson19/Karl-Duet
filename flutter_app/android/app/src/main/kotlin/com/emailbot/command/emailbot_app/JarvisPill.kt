@@ -36,7 +36,7 @@ class JarvisPill(private val service: JarvisHands) {
         orb.listening = listening
         view.contentDescription = text
         main.removeCallbacks(autoHide)
-        main.postDelayed(autoHide, if (listening) 12_000L else 3_500L)
+        main.postDelayed(autoHide, if (listening) 30_000L else 3_500L)
     }
 
     private fun create(): LinearLayout {

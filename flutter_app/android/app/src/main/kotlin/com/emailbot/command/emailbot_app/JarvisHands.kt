@@ -227,21 +227,28 @@ class JarvisHands : AccessibilityService() {
         return false
     }
 
-    fun scroll(forward: Boolean): Boolean {
+    /**
+     * Scrolls the page up or down. Pages side by side (WhatsApp's tabs) also call themselves scrollable and lie
+     * around the list, so the innermost tall one is the list. Rows that only move sideways are not tall.
+     */
+    fun scroll(forward: Boolean, within: AccessibilityNodeInfo? = rootInActiveWindow): Boolean {
         val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        val queue = ArrayDeque(listOfNotNull(rootInActiveWindow))
+        val screen = Rect().also { rootInActiveWindow?.getBoundsInScreen(it) }
         var best: AccessibilityNodeInfo? = null
-        var bestArea = 0
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::addLast)
-            if (!node.isScrollable || !node.isVisibleToUser) continue
-            val box = Rect().also(node::getBoundsInScreen)
-            if (box.width() * box.height() > bestArea) {
-                best = node
-                bestArea = box.width() * box.height()
+        var bestDepth = -1
+        var budget = 4000
+        fun look(node: AccessibilityNodeInfo, depth: Int) {
+            if (budget-- <= 0 || !node.isVisibleToUser) return
+            if (node.isScrollable && depth > bestDepth && node.className?.contains("Pager") != true) {
+                val box = Rect().also(node::getBoundsInScreen)
+                if (box.height() > screen.height() * 0.35f && box.width() > screen.width() * 0.5f) {
+                    best = node
+                    bestDepth = depth
+                }
             }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { look(it, depth + 1) }
         }
+        within?.let { look(it, 0) }
         return best?.performAction(action) == true
     }
 }

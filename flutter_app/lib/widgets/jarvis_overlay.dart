@@ -249,7 +249,7 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
 
   Future<void> _toggleWakeWord() async {
     HapticFeedback.selectionClick();
-    final enable = !_c.wakeWordEnabled;
+    final enable = !_c.wakeWordStays;
     if (enable) await _c.stopJarvisMode();
     await _c.toggleWakeWord(enable);
   }
@@ -289,7 +289,7 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
       case JarvisPhase.speaking:
         return (text: 'Tap to interrupt, or hold to reply', problem: false);
       case JarvisPhase.idle:
-        if (_c.wakeWordEnabled) {
+        if (_c.wakeWordStays) {
           return (
             text: 'Hey Jarvis is on. Say “Hey Jarvis” any time, or tap to talk.',
             problem: false,
@@ -461,7 +461,7 @@ class _JarvisOverlayState extends State<JarvisOverlay> with SingleTickerProvider
                               children: [
                                 Flexible(
                                   child: _WakeWordToggle(
-                                    enabled: _c.wakeWordEnabled,
+                                    enabled: _c.wakeWordStays,
                                     onTap: _toggleWakeWord,
                                   ),
                                 ),
@@ -820,11 +820,14 @@ class JarvisOrbGlyph extends StatelessWidget {
   final double size;
   final Object? heroTag;
 
-  const JarvisOrbGlyph({super.key, this.size = 28, this.heroTag});
+  /// Still while idle; it comes alive only while there is a talk.
+  final JarvisPhase phase;
+
+  const JarvisOrbGlyph({super.key, this.size = 28, this.heroTag, this.phase = JarvisPhase.idle});
 
   @override
   Widget build(BuildContext context) {
-    final orb = JarvisOrb(phase: JarvisPhase.idle, size: size, animate: false);
+    final orb = JarvisOrb(phase: phase, size: size, animate: phase != JarvisPhase.idle);
     if (heroTag == null) return orb;
     return Hero(tag: heroTag!, child: orb);
   }
@@ -856,7 +859,7 @@ class JarvisVoiceButton extends StatelessWidget {
           onTap: () => showJarvisOverlay(context, controller, briefing: false, heroTag: heroTag),
           child: SizedBox.square(
             dimension: 48,
-            child: Center(child: JarvisOrbGlyph(size: 34, heroTag: heroTag)),
+            child: Center(child: JarvisOrbGlyph(size: 34, heroTag: heroTag, phase: jarvisPhaseFromString(controller.talkPhase))),
           ),
         ),
       ),

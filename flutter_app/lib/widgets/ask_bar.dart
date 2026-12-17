@@ -25,11 +25,24 @@ class AskBar extends StatelessWidget {
     this.heroTag = 'jarvis-orb-duet',
   });
 
+  /// During a talk: what he heard or says, so you can see that he is with you.
+  String? get _talk {
+    final words = controller.wakeWordStatus;
+    return switch (controller.talkPhase) {
+      'listening' when words == 'Listening' => 'Listening, just talk',
+      // While you speak the newest words matter most
+      'listening' when words.length > 30 => '…${words.substring(words.length - 30).trimLeft()}',
+      'idle' => null,
+      _ => words,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final waiting = controller.messageToConfirm;
-    final hint = this.hint ??
+    final hint = _talk ??
+        this.hint ??
         (waiting != null && waiting.needsText ? 'Message to ${waiting.to}' : 'Ask or tell Jarvis…');
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
@@ -53,6 +66,7 @@ class AskBar extends StatelessWidget {
                 onSubmitted: onSend,
                 decoration: InputDecoration(
                   hintText: hint,
+                  hintMaxLines: 1,
                   hintStyle: theme.textTheme.bodyLarge?.copyWith(
                     height: 1.35,
                     color: theme.textTheme.bodySmall!.color,

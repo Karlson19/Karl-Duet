@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
@@ -17,6 +18,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -36,6 +38,8 @@ class JarvisCore private constructor(private val app: Context) :
     JarvisEar.Listener, JarvisActions.Host {
 
     companion object {
+        private val MUSIC = setOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_UNKNOWN)
+
         var existing: JarvisCore? = null
             private set
 
@@ -117,13 +121,17 @@ class JarvisCore private constructor(private val app: Context) :
                 applyListening()
                 result.success(null)
             }
-            "musicPlaying" -> result.success(app.getSystemService(AudioManager::class.java).isMusicActive)
+            // Not isMusicActive: that counts Jarvis's own voice, so he thought music was on and stopped listening
+            "musicPlaying" -> result.success(
+                app.getSystemService(AudioManager::class.java).activePlaybackConfigurations.any { it.audioAttributes.usage in MUSIC }
+            )
             "typeText" -> result.success(
                 JarvisHands.instance?.type(call.argument<String>("text") ?: "")?.name?.lowercase(Locale.US) ?: "no_hands"
             )
             "eraseBack" -> result.success(JarvisHands.instance?.eraseBack(call.argument<Int>("count") ?: 0) == true)
             "pill" -> {
                 val text = call.argument<String>("text") ?: ""
+                Log.i("JarvisTalk", if (text.isEmpty()) "quiet" else if (call.argument<Boolean>("listening") == true) "listening" else "busy")
                 // Inside the app the overlay already shows this
                 if (text.isEmpty()) JarvisHands.instance?.hidePill()
                 else if (activity?.isShowing != true) JarvisHands.instance?.showPill(text, call.argument<Boolean>("listening") == true)
